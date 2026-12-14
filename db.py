@@ -15,7 +15,9 @@ REVERT_LOOKBACK = "1 day"
 
 def record_flag(db_pool, event, indicator_name, result):
     """
-    INSERT a triggered indicator into flagged_events. Swallows errors
+    INSERT a triggered indicator into flagged_events, unless a row for the
+    same (rc_id, indicator_name) already exists. Returns the number of rows
+    inserted (0 or 1; None when there is nothing to do). Swallows errors
     after logging so DB issues don't stop the monitor.
     """
     if not db_pool:
@@ -42,13 +44,19 @@ def record_flag(db_pool, event, indicator_name, result):
     try:
         with db_pool.connection() as conn:
             with conn.cursor() as cur:
+                # The WHERE NOT EXISTS makes the insert replay-safe: after a
+                # resume with `since` (see stream_state.py) the stream repeats
+                # events we already handled, and they must not double-count.
                 cur.execute(
                     """
                     INSERT INTO flagged_events
                         (rc_id, event_timestamp, item_qid, event_user,
                          indicator_name, indicator_details,
                          revision_old, revision_new)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    SELECT %s, %s, %s, %s, %s, %s, %s, %s
+                     WHERE NOT EXISTS (
+                           SELECT 1 FROM flagged_events
+                            WHERE rc_id = %s AND indicator_name = %s)
                     """,
                     (
                         rc_id, event_ts,
@@ -56,8 +64,10 @@ def record_flag(db_pool, event, indicator_name, result):
                         indicator_name,
                         Jsonb(details_payload),
                         revision.get('old'), revision.get('new'),
+                        rc_id, indicator_name,
                     ),
                 )
+                return cur.rowcount
     except Exception as e:
         logger.error(
             f"record_flag failed for {indicator_name} on {event.get('title')}: {e}",
@@ -239,5 +249,60 @@ def mark_reverts(db_pool, event):
     except Exception as e:
         logger.error(
             f"mark_reverts failed on event {event.get('id')}: {e}", exc_info=True
+        )
+        return 0
+
+
+# MediaWiki tags a revision 'mw-reverted' once any later edit reverts it:
+# undo, rollback, restore or a manual edit back to an earlier state, in any
+# interface language. The public mediawiki.revision-tags-change stream emits
+# an event when that tag is added, so this is the language-independent
+# counterpart of mark_reverts' comment parsing.
+REVERTED_TAG = 'mw-reverted'
+WIKIDATA_DB = 'wikidatawiki'
+
+
+def added_tags(event):
+    """Tags present on a revision-tags-change event but not in its prior state."""
+    now = set(event.get('tags') or ())
+    before = set((event.get('prior_state') or {}).get('tags') or ())
+    return now - before
+
+
+def reverted_rev_from_tags(event, wiki=WIKIDATA_DB):
+    """rev_id of a revision that just gained 'mw-reverted' on `wiki`, else None."""
+    if event.get('database') != wiki:
+        return None
+    if REVERTED_TAG not in added_tags(event):
+        return None
+    rev_id = event.get('rev_id')
+    return rev_id if isinstance(rev_id, int) else None
+
+
+def mark_reverts_from_tags(db_pool, event):
+    """
+    Handle a mediawiki.revision-tags-change event: if it adds 'mw-reverted'
+    to a Wikidata revision, mark flags on that revision reverted. Returns the
+    rowcount (0 when the event is not a revert tag or nothing matched).
+    """
+    if not db_pool:
+        return 0
+    rev_id = reverted_rev_from_tags(event)
+    if rev_id is None:
+        return 0
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE flagged_events
+                   SET reverted_at = NOW()
+                 WHERE revision_new = %s AND reverted_at IS NULL
+                """,
+                (rev_id,),
+            )
+            return cur.rowcount
+    except Exception as e:
+        logger.error(
+            f"mark_reverts_from_tags failed for rev {rev_id}: {e}", exc_info=True
         )
         return 0

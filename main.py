@@ -16,7 +16,8 @@ from indicators import (
     high_wp_count_removed, labels_less_consistent, time_travel_edge,
     end_before_beginning, constraint_check_candidate,
 )
-from db import record_flag, mark_reverts, mark_corrections
+from db import record_flag, mark_reverts, mark_corrections, mark_reverts_from_tags
+from stream_state import StreamPosition
 
 logger = logging.getLogger('wdemon')
 
@@ -34,6 +35,13 @@ TIER2_INDICATORS = [high_wp_count_removed, labels_less_consistent, time_travel_e
 MEASUREMENT_INDICATORS = {constraint_check_candidate}
 
 ALL_INDICATORS = TIER1_INDICATORS + TIER2_INDICATORS + list(MEASUREMENT_INDICATORS)
+
+# recentchange carries the edits; revision-tags-change tells us, in any UI
+# language, when MediaWiki tags one of them 'mw-reverted'.
+STREAMS = ('recentchange', 'revision-tags-change')
+TAGS_CHANGE_STREAM = 'mediawiki.revision-tags-change'
+# Key in stream_state; change it if STREAMS changes meaning.
+POSITION_NAME = 'wikidatawiki:recentchange+revision-tags-change'
 
 CONSTRAINT_LOG_PATH = "constraint_candidates.csv"
 CONSTRAINT_LOG_FIELDS = ("event_ts", "rc_id", "qid", "property_id", "action", "has_qid_value")
@@ -71,66 +79,105 @@ def _log_measurement(writer, event, result):
         '1' if result.get('has_qid_value') else '0',
     ])
 
+def is_wikidata_event(event):
+    """Both streams we read name the wiki differently: recentchange uses
+    `wiki`, revision-tags-change uses `database`."""
+    return (event.get('wiki') == 'wikidatawiki'
+            or event.get('database') == 'wikidatawiki')
+
+
+def is_tags_change(event):
+    return (event.get('meta') or {}).get('stream') == TAGS_CHANGE_STREAM
+
+
+def handle_recentchange(event, db_pool=None, measurement_writer=None):
+    """Run indicators and revert/correction tracking on one recentchange event."""
+    user = event.get('user', 'Unknown User')
+    title = event.get('title', 'Unknown Title')
+    comment = event.get('comment', 'No comment')
+    timestamp = event.get('timestamp', int(time.time()))
+
+    readable_time = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(timestamp))
+
+    pywikibot.output(f"[{readable_time}] {user}: {title} — {comment}")
+
+    fired = set()
+    for indicator in ALL_INDICATORS:
+        try:
+            result = indicator(event, logger=logger, db_pool=db_pool)
+        except Exception as e:
+            logger.warning(f"{indicator.__name__} error on {title}: {e}")
+            continue
+        if not result:
+            continue
+        if indicator in MEASUREMENT_INDICATORS:
+            if measurement_writer is not None:
+                _log_measurement(measurement_writer, event, result)
+            continue
+        fired.add(indicator.__name__)
+        rev = event.get('revision', {}).get('new', '?')
+        pywikibot.output(f"  ⚑ {indicator.__name__} [{title} r{rev}]: {result}")
+        record_flag(db_pool, event, indicator.__name__, result)
+
+    corrected = mark_corrections(db_pool, event, fired)
+    if corrected:
+        pywikibot.output(f"  ✓ marked {corrected} row(s) corrected via {user}")
+
+    reverted = mark_reverts(db_pool, event)
+    if reverted:
+        pywikibot.output(f"  ↩ marked {reverted} row(s) reverted via {user}")
+
+
 def run_wikidata_monitor(db_pool=None, measurement_writer=None):
     """
-    Consumes the Wikimedia 'recentchange' stream and filters for Wikidata
-    entity pages (see ENTITY_NAMESPACES; non-entity pages are skipped silently).
-    Runs Tier 1 + Tier 2 indicators on every event and prints any that trigger.
-    Measurement indicators (e.g. constraint_check_candidate) are written to
-    `measurement_writer` instead of stdout/flagged_events.
+    Consumes the Wikimedia 'recentchange' and 'revision-tags-change' streams
+    for Wikidata. recentchange events on entity pages (see ENTITY_NAMESPACES;
+    others are skipped silently) run Tier 1 + Tier 2 indicators and print any
+    that trigger; tags-change events mark flags reverted when their revision
+    gains 'mw-reverted'. Measurement indicators (e.g.
+    constraint_check_candidate) are written to `measurement_writer` instead of
+    stdout/flagged_events.
+
+    The position of the newest event handled is saved to `stream_state`, and
+    every (re)connection resumes from it with `since`, so a disconnect or a
+    restart no longer drops the edits made in between.
     """
     pywikibot.output(">>> Starting Wikidata Recent Changes Monitor...")
 
+    position = StreamPosition(db_pool, POSITION_NAME)
+    position.load()
+
     while True:
         try:
-            stream = EventStreams(streams='recentchange')
-            stream.register_filter(wiki='wikidatawiki')
+            since = position.since()
+            stream_kwargs = {'streams': list(STREAMS)}
+            if since:
+                stream_kwargs['since'] = since
+            stream = EventStreams(**stream_kwargs)
+            stream.register_filter(is_wikidata_event)
 
-            pywikibot.output(">>> Connection established. Listening for changes...")
+            if since:
+                pywikibot.output(f">>> Connection established. Resuming from {since}...")
+            else:
+                pywikibot.output(">>> Connection established. Listening for changes...")
 
             for event in stream:
-                if not is_entity_event(event):
-                    continue
-
-                user = event.get('user', 'Unknown User')
-                title = event.get('title', 'Unknown Title')
-                comment = event.get('comment', 'No comment')
-                timestamp = event.get('timestamp', int(time.time()))
-
-                readable_time = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(timestamp))
-
-                pywikibot.output(f"[{readable_time}] {user}: {title} — {comment}")
-
-                fired = set()
-                for indicator in ALL_INDICATORS:
-                    try:
-                        result = indicator(event, logger=logger, db_pool=db_pool)
-                    except Exception as e:
-                        logger.warning(f"{indicator.__name__} error on {title}: {e}")
-                        continue
-                    if not result:
-                        continue
-                    if indicator in MEASUREMENT_INDICATORS:
-                        if measurement_writer is not None:
-                            _log_measurement(measurement_writer, event, result)
-                        continue
-                    fired.add(indicator.__name__)
-                    rev = event.get('revision', {}).get('new', '?')
-                    pywikibot.output(f"  ⚑ {indicator.__name__} [{title} r{rev}]: {result}")
-                    record_flag(db_pool, event, indicator.__name__, result)
-
-                corrected = mark_corrections(db_pool, event, fired)
-                if corrected:
-                    pywikibot.output(f"  ✓ marked {corrected} row(s) corrected via {user}")
-
-                reverted = mark_reverts(db_pool, event)
-                if reverted:
-                    pywikibot.output(f"  ↩ marked {reverted} row(s) reverted via {user}")
+                if is_tags_change(event):
+                    reverted = mark_reverts_from_tags(db_pool, event)
+                    if reverted:
+                        pywikibot.output(
+                            f"  ↩ marked {reverted} row(s) reverted via mw-reverted "
+                            f"tag on r{event.get('rev_id')}")
+                elif is_entity_event(event):
+                    handle_recentchange(event, db_pool, measurement_writer)
+                position.observe(event)
 
         except KeyboardInterrupt:
+            position.save()
             pywikibot.output("\n>>> Monitor stopped by user.")
             break
         except (ConnectionError, Exception) as e:
+            position.save()
             pywikibot.error(f"Stream interrupted: {e}")
             pywikibot.output(">>> Retrying in 10 seconds...")
             time.sleep(10)

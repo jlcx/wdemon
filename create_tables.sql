@@ -33,3 +33,16 @@ COMMENT ON COLUMN flagged_events.revision_old IS 'Old revision ID (if available)
 COMMENT ON COLUMN flagged_events.revision_new IS 'New revision ID (if available)';
 COMMENT ON COLUMN flagged_events.reverted_at IS 'Set when a subsequent stream event undoes revision_new; NULL = not yet reverted';
 COMMENT ON COLUMN flagged_events.corrected_at IS 'Set when a subsequent non-flagging edit on the same slot (e.g. (item_qid, lang) for description flags) fixes the content; NULL = not yet corrected';
+-- Used by record_flag's replay check (same rc_id + indicator already stored).
+-- On an existing database, run this once; without it the check scans the table.
+CREATE INDEX IF NOT EXISTS idx_flagged_events_rc_indicator
+    ON flagged_events(rc_id, indicator_name);
+
+-- Newest event handled per stream consumer, so main.py can resume with
+-- EventStreams `since` after a disconnect or restart (see stream_state.py).
+-- main.py also creates this table on first use.
+CREATE TABLE IF NOT EXISTS stream_state (
+    stream_name   TEXT PRIMARY KEY,
+    last_event_dt TIMESTAMPTZ NOT NULL,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
