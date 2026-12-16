@@ -36,6 +36,8 @@ Indicators are functions that accept a processed event dict and return either `N
 - **Tier 2** — Tier 1 + PostgreSQL DB queries via `psycopg` connection pool: `time_travel_edge` (stub), `high_wp_count_removed`
 - **Tier 3** — web API calls (not yet implemented)
 
+Edit comments name the value an edit touched even when it was removed, and join the editor's own note on after it. Indicators that flag an added value must skip removals (`_is_removal`), and ones that read a date must use `_edited_claim`, which drops the note.
+
 All indicators have the signature `indicator(processed_event, logger=None, db_pool=None)`.
 
 ### Constants (`wd_constants.py`)

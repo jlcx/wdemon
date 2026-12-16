@@ -75,15 +75,61 @@ CASES = [
         [_row('P569', 1879), _row('P570', 1955)],
         'none',
     ),
-    # Qualifier group: P580 start 2020, P582 end 2010 on same P69 stmt → fire.
+    # Qualifiers on a P69 statement are inverted, but the edit is to a P580
+    # statement: that conflict was there before → no fire.
     (
-        'qualifier_group_inverted',
+        'other_statements_qualifiers_ignored',
         _event('Q1', '/* wbsetclaim-update:2||1 */ [[Property:P580]]: 2020'),
         [
             _row('P580', 2020, sp='P69', st='Q100'),
             _row('P582', 2010, sp='P69', st='Q100'),
         ],
+        'none',
+    ),
+    # Inverted qualifiers on a statement of the edited property → fire.
+    (
+        'edited_statements_qualifiers_inverted',
+        _event('Q1', '/* wbsetclaim-update:2||1|2 */ [[Property:P571]]: 1900'),
+        [
+            _row('P580', 2020, sp='P571', st=''),
+            _row('P582', 2010, sp='P571', st=''),
+        ],
         'fire',
+    ),
+    # Main dates P580/P582 conflict, but the edited P569 fits both → no fire.
+    (
+        'main_conflict_not_involving_edit',
+        _event('Q1', '/* wbsetclaim-update:2||1 */ [[Property:P569]]: 1900'),
+        [_row('P580', 1990), _row('P582', 1980)],
+        'none',
+    ),
+    # '20. century' is not the year 20, and it replaces the stored P570.
+    (
+        'century_is_not_a_year',
+        _event('Q1', '/* wbsetclaim-update:2||1|1 */ [[Property:P570]]: 20. century'),
+        [_row('P569', 1869), _row('P570', 1860)],
+        'none',
+    ),
+    (
+        'decade_is_not_a_year',
+        _event('Q1', '/* wbsetclaim-update:2||1 */ [[Property:P570]]: 1930s'),
+        [_row('P569', 1935)],
+        'none',
+    ),
+    # Numbers and property links in the editor's note are not the date.
+    (
+        'year_in_editor_note_ignored',
+        _event('Q1', '/* wbcreateclaim-create:1| */ [[Property:P569]]: '
+                     '13 March 1929, Overlijdens 2026-12-16 (NRC)'),
+        [_row('P570', 2021)],
+        'none',
+    ),
+    (
+        'date_property_in_editor_note_ignored',
+        _event('Q1', '/* wbsetclaim-update:2||1 */ [[Property:P31]]: [[Q5]], '
+                     'see [[Property:P569]]: 1950'),
+        [_row('P569', 1950), _row('P570', 1940)],
+        'none',
     ),
     # Two DIFFERENT qualifier groups, neither individually inverted → no fire.
     # (tests that cross-group comparison is not done.)

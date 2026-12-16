@@ -23,7 +23,25 @@ START_PROPS = frozenset(WD_STARTS.keys())
 END_PROPS = frozenset(WD_ENDS.keys())
 START_END_PROPS = START_PROPS | END_PROPS
 
-PROPERTY_LINK_RE = re.compile(r'\[\[Property:(P\d+)\]\]', re.IGNORECASE)
+CLAIM_TEXT_RE = re.compile(r'\[\[Property:(P\d+)\]\]:\s*(.*)', re.IGNORECASE | re.DOTALL)
+
+
+def _edited_claim(parsed_comment):
+    """(property id, value text) of the statement an edit is about. The editor's
+    own note, joined on with ', ', is cut off: it often contains years or other
+    property links. Only for values without ', ' of their own, such as dates."""
+    details = parsed_comment.get('details') or {}
+    m = CLAIM_TEXT_RE.match(details.get('manual_comment_part', ''))
+    if m:
+        return m.group(1).upper(), re.split(r',\s', m.group(2), maxsplit=1)[0].strip()
+    return parsed_comment.get('property_id'), ''
+
+
+def _is_removal(parsed_comment):
+    """True for wbremoveclaims, wbremovequalifiers, wbremovereferences: the
+    comment names the value that was taken away, not one that was added."""
+    return parsed_comment['action'].startswith('wbremove')
+
 
 # --- Indicator Functions ---
 
@@ -92,6 +110,8 @@ def self_reference_added(processed_event, logger=None, db_pool=None):
     indicator_name = "self_reference_added"
     title = processed_event['title']
     parsed_comment = parse_edit_comment(processed_event['comment'])
+    if _is_removal(parsed_comment):
+        return None
     details = parsed_comment.get('details', {})
     pid = parsed_comment.get('property_id')
     if 'claim_value_qid' in details and details['claim_value_qid'] == title:
@@ -356,7 +376,9 @@ def bad_description(processed_event, logger=None, db_pool=None, threshold=BAD_DE
     """
     indicator_name = "bad_description"
     parsed_comment = parse_edit_comment(processed_event.get('comment', ''))
-    if not parsed_comment.get('action', '').startswith('wbsetdescription'):
+    action = parsed_comment.get('action', '')
+    if (not action.startswith('wbsetdescription')
+            or action == 'wbsetdescription-remove'):
         return None
     details = parsed_comment.get('details') or {}
     # value_part excludes any bot/editor summary Wikibase appended after the
@@ -421,13 +443,12 @@ def dob_first_century(processed_event, logger=None, db_pool=None):
     """
     indicator_name = "dob_first_century"
     parsed_comment = parse_edit_comment(processed_event.get('comment', ''))
-    trailing = parsed_comment.get('details', {}).get('manual_comment_part', '')
-    # property_id may be None when the value isn't a QID link (e.g. dates),
-    # so also check for P569 directly in the trailing text
-    pid = parsed_comment.get('property_id')
-    if pid != 'P569' and '[[Property:P569]]' not in trailing:
+    if _is_removal(parsed_comment):
         return None
-    m = FIRST_CENTURY_DATE.search(trailing)
+    pid, date_text = _edited_claim(parsed_comment)
+    if pid != 'P569':
+        return None
+    m = FIRST_CENTURY_DATE.search(date_text)
     if m:
         year = int(m.group(1))
         title = processed_event.get('title', '?')
@@ -624,26 +645,10 @@ def time_travel_edge(processed_event, logger=None, db_pool=None):
     }
 
 
-def _touched_properties(parsed_comment):
-    """Props mentioned by the edit: main claim prop + any [[Property:Pxx]]
-    links in the trailing manual comment (which is where qualifier-prop edits
-    and date-value claims surface Pxx)."""
-    touched = set()
-    pid = parsed_comment.get('property_id')
-    if pid:
-        touched.add(pid)
-    trailing = (parsed_comment.get('details') or {}).get('manual_comment_part', '')
-    for m in PROPERTY_LINK_RE.finditer(trailing):
-        touched.add(m.group(1).upper())
-    return touched
-
-
-# Matches [[Property:Pxx]]: <value-text> — lazy to next [[Property: or end.
-PROP_VALUE_RE = re.compile(
-    r'\[\[Property:(P\d+)\]\]:\s*(.*?)(?=\[\[Property:|\Z)',
-    re.IGNORECASE | re.DOTALL,
-)
 BCE_RE = re.compile(r'\b(?:BCE|BC|B\.C\.E?\.?)\b', re.IGNORECASE)
+# Dates coarser than a year: '20. century', '2. millennium', '1930s',
+# '10000 years BCE'. Their number is not a year.
+COARSE_DATE_RE = re.compile(r'century|millennium|years?\b|\d+s\b', re.IGNORECASE)
 # Standalone 1-4 digit integer (not part of a longer number).
 YEAR_TOKEN_RE = re.compile(r'(?<!\d)(\d{1,4})(?!\d)')
 
@@ -664,37 +669,21 @@ def _parse_year_from_text(text):
     return -year if BCE_RE.search(text) else year
 
 
-def _stream_start_end_years(parsed_comment):
-    """{prop_id: year} for each [[Property:Pxx]]: <date-text> in trailing,
-    keeping only start/end props with parseable years."""
-    trailing = (parsed_comment.get('details') or {}).get('manual_comment_part', '')
-    if not trailing:
-        return {}
-    out = {}
-    for m in PROP_VALUE_RE.finditer(trailing):
-        pid = m.group(1).upper()
-        if pid not in START_END_PROPS:
-            continue
-        year = _parse_year_from_text(m.group(2))
-        if year is not None:
-            out[pid] = year
-    return out
-
-
 def end_before_beginning(processed_event, logger=None, db_pool=None):
     """
-    Flags claim edits on start/end date properties where the item's current
-    wd_dates state contains an end that precedes a start within the same
-    statement-group (main dates share one group; qualifier dates group by
-    (source_property, source_target)).
+    Flags claim edits on start/end date properties where the edited date
+    conflicts with the item's other dates: an end that precedes a start. The
+    edited statement's main date is compared with the item's other main dates,
+    and the qualifiers on statements of the edited property with each other.
+    Conflicts elsewhere on the item were there before the edit and are ignored.
 
     Compares at year precision. Ignores rows with precision < 9 (decade or
     coarser) to avoid spurious inversions from fuzzy dates.
 
-    To bridge the wd_dates snapshot lag, any [[Property:Pxx]]: <date-text>
-    in the trailing comment is parsed and treated as authoritative for that
-    prop in the main group — so an edit that introduces an inversion against
-    an existing stored date will fire on the same event, not next sync.
+    To bridge the wd_dates snapshot lag, the date in the edit comment is
+    treated as authoritative for that prop in the main group — so an edit that
+    introduces an inversion against an existing stored date will fire on the
+    same event, not next sync.
     """
     indicator_name = "end_before_beginning"
     if not db_pool:
@@ -710,12 +699,11 @@ def end_before_beginning(processed_event, logger=None, db_pool=None):
     if parsed.get('action') not in CLAIM_CREATE_OR_UPDATE:
         return None
 
-    touched = _touched_properties(parsed)
-    touched_start_end = touched & START_END_PROPS
-    if not touched_start_end:
+    pid, date_text = _edited_claim(parsed)
+    if pid not in START_END_PROPS:
         return None
-
-    stream_years = _stream_start_end_years(parsed)
+    coarse = bool(COARSE_DATE_RE.search(date_text))
+    stream_year = None if coarse else _parse_year_from_text(date_text)
 
     try:
         with db_pool.connection() as conn, conn.cursor() as cur:
@@ -734,7 +722,7 @@ def end_before_beginning(processed_event, logger=None, db_pool=None):
         if logger:
             logger.error(f"{indicator_name} DB error for {qid}: {e}", exc_info=True)
         return None
-    if not rows and not stream_years:
+    if not rows:
         return None
 
     # Group by (source_property, source_target); each entry: (prop, year).
@@ -747,16 +735,27 @@ def end_before_beginning(processed_event, logger=None, db_pool=None):
             continue
         groups.setdefault((sp, st), []).append((prop, year))
 
-    # Stream values supersede wd_dates for matching props in the main group.
-    if stream_years:
-        main = [(p, y) for (p, y) in groups.get(('', ''), []) if p not in stream_years]
-        main.extend(stream_years.items())
+    # The edit supersedes wd_dates for its property in the main group; a date
+    # too coarse to compare just removes the stored one.
+    if stream_year is not None or coarse:
+        main = [(p, y) for (p, y) in groups.get(('', ''), []) if p != pid]
+        if stream_year is not None:
+            main.append((pid, stream_year))
         groups[('', '')] = main
 
     inversions = []
     for (sp, st), entries in groups.items():
+        if sp not in ('', pid):
+            continue
         start_years = [y for p, y in entries if p in START_PROPS]
         end_years = [y for p, y in entries if p in END_PROPS]
+        if sp == '':
+            # Only conflicts that involve the edited date.
+            edited = [y for p, y in entries if p == pid]
+            if pid in START_PROPS:
+                start_years = edited
+            else:
+                end_years = edited
         if not start_years or not end_years:
             continue
         max_start = max(start_years)
@@ -773,13 +772,13 @@ def end_before_beginning(processed_event, logger=None, db_pool=None):
 
     if logger:
         logger.info(
-            f"{indicator_name}: {qid} touched {sorted(touched_start_end)}, "
+            f"{indicator_name}: {qid} touched {pid}, "
             f"{len(inversions)} inverted pair(s)"
         )
     return {
         "indicator": indicator_name,
         "qid": qid,
-        "touched": sorted(touched_start_end),
+        "touched": [pid],
         "inversions": inversions,
         "details": (
             f"{qid}: " + "; ".join(
