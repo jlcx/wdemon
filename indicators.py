@@ -36,6 +36,7 @@ PROPERTY_LINK_RE = re.compile(r'\[\[Property:(P\d+)\]\]', re.IGNORECASE)
 def large_removal(processed_event, logger=None, db_pool=None, removal_threshold_bytes=2500):
     """
     Checks if an edit resulted in a large removal of content (bytes).
+    Items emptied by being merged into another are skipped.
 
     Args:
         processed_event (dict): The structured event data from the stream.
@@ -48,6 +49,11 @@ def large_removal(processed_event, logger=None, db_pool=None, removal_threshold_
     """
     length_data = processed_event.get('length')
     indicator_name = "large_removal"
+
+    # Merging moves the content to the target item, so the source always shrinks.
+    action = parse_edit_comment(processed_event.get('comment', ''))['action']
+    if action == 'wbmergeitems-to':
+        return None
 
     if not length_data:
         # Cannot determine length change

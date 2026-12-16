@@ -32,7 +32,7 @@ Two complementary mechanisms resolve flags:
 ### Indicator system (`indicators.py`)
 Indicators are functions that accept a processed event dict and return either `None` (not triggered) or a dict describing the flag. They are organized in tiers by what they need:
 
-- **Tier 1** — event data only: `ip_edit`, `temp_edit`, `large_removal`, `self_reference_added`, `life_dates_changed` (edits to existing P569/P570 statements; not new statements, nor reference-only or rank-only edits), `known_vandalism_value` (claim create/update whose value is a QID from `VANDALISM_MAGNET_QIDS` — a small hand-maintained set of repeat vandalism targets)
+- **Tier 1** — event data only: `ip_edit`, `temp_edit`, `large_removal` (not items emptied by a merge), `self_reference_added`, `life_dates_changed` (edits to existing P569/P570 statements; not new statements, nor reference-only or rank-only edits), `known_vandalism_value` (claim create/update whose value is a QID from `VANDALISM_MAGNET_QIDS` — a small hand-maintained set of repeat vandalism targets)
 - **Tier 2** — Tier 1 + PostgreSQL DB queries via `psycopg` connection pool: `time_travel_edge` (stub), `high_wp_count_removed`
 - **Tier 3** — web API calls (not yet implemented)
 
