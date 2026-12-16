@@ -7,10 +7,11 @@ logger = logging.getLogger(__name__) # Optional: get logger for this module
 
 # Wikibase joins the auto-summary value and the editor's own summary with ', '
 # (SummaryFormatter). Free-text values never contain wiki markup, so a comma
-# immediately followed by a [[link]] marks the seam. Values themselves may
+# immediately followed by a [[link]] or a #tag (batch tools append e.g.
+# ', #temporary_batch_1797452515218') marks the seam. Values themselves may
 # contain commas ('wissenschaftlicher Artikel, 15. August 1991'), so splitting
 # on the first comma alone would truncate legitimate text.
-USER_SUMMARY_SEAM = re.compile(r',\s*(?=\[\[)')
+USER_SUMMARY_SEAM = re.compile(r',\s*(?=\[\[|#[A-Za-z])')
 
 # Actions whose trailing text is a free-text value rather than a rendered claim.
 # Claim summaries join multiple '[[Property:Pxx]]: value' pairs with the same

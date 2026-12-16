@@ -152,3 +152,23 @@ def test_bad_description(case_id, desc, expected):
         return
     else:
         raise ValueError(f'unknown expectation {expected!r} for {case_id}')
+
+
+def test_batch_tag_is_not_part_of_the_description():
+    """The ', #temporary_batch_N' suffix used to add about 0.64 to the score."""
+    from indicators import bad_description
+    from utils import parse_edit_comment
+    desc = ('ukrajinský chemik, akademik Národní akademie věd Ukrajiny, '
+            'řádný člen Vědecké společnosti Ševčenkovy (1925–1991)')
+    comment = (f'/* wbsetdescription-add:1|cs */ {desc}, '
+               '#temporary_batch_1797452924291')
+    details = parse_edit_comment(comment)['details']
+    assert details['value_part'] == desc
+    assert details['user_summary'] == '#temporary_batch_1797452924291'
+    assert bad_description({'title': 'Q42', 'comment': comment}) is None
+
+
+def test_hash_inside_a_description_is_kept():
+    from utils import split_value_and_summary
+    text = 'song by X, #1 hit in C# minor'
+    assert split_value_and_summary(text) == (text, None)
