@@ -150,15 +150,29 @@ def known_vandalism_value(processed_event, logger=None, db_pool=None,
 
 # TODO what about a more general "date changed"?  what about a more specific "date changed to" (e.g. 2001-9-11)?  how should these be organized?
 
+# Actions that add a new statement rather than touch an existing one.
+NEW_STATEMENT_ACTIONS = ('wbsetclaim-create', 'wbcreateclaim')
+# Actions that touch only a statement's references or rank, not its value.
+REFERENCE_OR_RANK_ACTIONS = ('wbsetclaim-update-references',
+                             'wbsetclaim-update-rank',
+                             'wbsetreference', 'wbremovereferences')
+
+
 def life_dates_changed(processed_event, logger=None, db_pool=None):
     """
-    Checks if an edit changed dates of birth (P569), death (P570), or other life dates
+    Checks if an edit changed or removed an existing date of birth (P569) or
+    death (P570) statement. Adding a new statement, or editing only references
+    or rank, does not count: those were over half of all flags and almost
+    never reverted.
     """
     # TODO figure out how to approach other beginnings and endings; it's not all people, people!
     indicator_name = "life_dates_changed"
     date_props = ("P569", "P570")
     title = processed_event['title']
     parsed_comment = parse_edit_comment(processed_event['comment'])
+    if parsed_comment['action'].startswith(
+            NEW_STATEMENT_ACTIONS + REFERENCE_OR_RANK_ACTIONS):
+        return None
     # property_id is None when the claim value isn't a QID link — which is
     # every date value — so also check for the property in the trailing text
     trailing = parsed_comment.get('details', {}).get('manual_comment_part', '')
