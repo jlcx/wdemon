@@ -58,6 +58,5 @@ Outcomes by indicator (flags judged after `--settle`, default 1 day: reverted, c
 
 ## Key design notes
 
-- The `wdemon.py` mentioned in the most recent commit is the intended new main entry point but is not yet present in the repo.
 - Indicator functions are designed to be stateless and independently callable — pass `logger` and `db_pool` only when available.
 - `wd_constants.all_times` is the union of `starts`, `ends`, and `others` property sets.
