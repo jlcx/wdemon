@@ -2,19 +2,25 @@
 """
 CLI report of unreverted flagged_events.
 
-Three sections:
+Sections:
   1. Outcomes by indicator: of the flags old enough to judge, how many were
      later reverted, corrected or are still standing
-  2. Top users by unreverted flag count
-  3. Most recent unreverted flags (detail lines)
+  2. The same outcomes split by editor type (bot, ip, temp, registered) and
+     by language (label, description and alias edits), each with its
+     indicators beneath it; --split picks which
+  3. Top users by unreverted flag count
+  4. Most recent unreverted flags (detail lines)
 
 Usage:
     python report.py [--since '7 days'] [--limit 20] [--user USERNAME]
-                     [--settle '1 day'] [--outcomes-only]
+                     [--settle '1 day'] [--split editor,language]
+                     [--outcomes-only]
 """
 import argparse
 
 from psycopg_pool import ConnectionPool
+
+from utils import IPV4_USER_RE, IPV6_USER_RE, TEMP_USER_RE
 
 DB_CONNINFO = "dbname=algae"
 
@@ -31,14 +37,23 @@ def main():
                     help="Only judge flags at least this old in the outcomes "
                          "section; younger ones are counted as 'fresh' "
                          "(default: '1 day')")
+    ap.add_argument('--split', default='editor,language', type=_parse_split,
+                    help="Comma-separated outcome splits to print after the "
+                         "by-indicator table: editor, language, or none "
+                         "(default: editor,language). The language split "
+                         "shows the --limit languages with most judged flags.")
     ap.add_argument('--outcomes-only', action='store_true',
-                    help="Print only the outcomes-by-indicator section")
+                    help="Print only the outcomes sections")
     args = ap.parse_args()
 
     pool = ConnectionPool(conninfo=DB_CONNINFO, min_size=1, max_size=2, open=True)
     try:
         with pool.connection() as conn, conn.cursor() as cur:
             print_indicator_outcomes(cur, args.since, args.settle, args.user)
+            for split in args.split:
+                print()
+                print_split_outcomes(cur, split, args.since, args.settle,
+                                     args.user, args.limit)
             if args.outcomes_only:
                 return
             print()
@@ -136,6 +151,192 @@ def format_indicator_outcomes(rows, since, settle, user=None):
 def print_indicator_outcomes(cur, since, settle, user=None):
     rows = fetch_indicator_outcomes(cur, since, settle, user)
     print("\n".join(format_indicator_outcomes(rows, since, settle, user)))
+
+
+SPLITS = ('editor', 'language')
+
+
+def _parse_split(value):
+    parts = [p.strip() for p in value.split(',') if p.strip()]
+    if parts == ['none']:
+        return []
+    bad = [p for p in parts if p not in SPLITS]
+    if bad:
+        raise argparse.ArgumentTypeError(
+            f"unknown split {', '.join(bad)} (choose from {', '.join(SPLITS)}, or none)")
+    return list(dict.fromkeys(parts))
+
+
+def _flag_columns(cur):
+    """Names of the optional flagged_events columns present (edit_lang,
+    editor_type): a database made before they existed lacks them until
+    main.py or create_tables.sql adds them."""
+    cur.execute(
+        """
+        SELECT attname FROM pg_attribute
+         WHERE attrelid = 'flagged_events'::regclass
+           AND attname IN ('edit_lang', 'editor_type')
+           AND NOT attisdropped
+        """)
+    return {row[0] for row in cur.fetchall()}
+
+
+# Rows without a stored editor_type (recorded before it existed) are
+# classified from the user name with the same patterns as utils.editor_type.
+# The bot flag was not kept for them, so their bots count as 'registered'.
+EDITOR_FROM_NAME = """CASE
+        WHEN event_user IS NULL OR event_user = '' THEN 'unknown'
+        WHEN event_user ~ %(ipv4_re)s OR event_user ~ %(ipv6_re)s THEN 'ip'
+        WHEN event_user ~ %(temp_re)s THEN 'temp'
+        ELSE 'registered' END"""
+# Before edit_lang existed only the term indicators kept a language, in
+# their details.
+LANG_FROM_DETAILS = "NULLIF(indicator_details->>'lang', '')"
+
+
+def _split_exprs(columns):
+    """SQL for (editor type, language, is-inferred) given the columns present."""
+    if 'editor_type' in columns:
+        editor = f"COALESCE(editor_type, {EDITOR_FROM_NAME})"
+        inferred = "editor_type IS NULL"
+    else:
+        editor, inferred = EDITOR_FROM_NAME, "TRUE"
+    if 'edit_lang' in columns:
+        lang = f"COALESCE(edit_lang, {LANG_FROM_DETAILS})"
+    else:
+        lang = LANG_FROM_DETAILS
+    return editor, lang, inferred
+
+
+# One row per (group, indicator) plus a subtotal per group (indicator NULL),
+# with the same counts as OUTCOMES_SQL. {group} is a fixed expression from
+# _split_exprs, never user input.
+SPLIT_OUTCOMES_SQL = """
+    WITH f AS (
+        SELECT indicator_name, reverted_at, corrected_at,
+               {group} AS grp,
+               ({inferred}) AS inferred,
+               COALESCE(event_timestamp, processed_timestamp) AS edit_ts
+          FROM flagged_events
+         WHERE COALESCE(event_timestamp, processed_timestamp) > NOW() - %(since)s::interval
+           AND (%(user)s::text IS NULL OR event_user = %(user)s::text)
+    )
+    SELECT grp, indicator_name,
+           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval) AS n_judged,
+           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
+                              AND reverted_at IS NOT NULL) AS n_reverted,
+           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
+                              AND reverted_at IS NULL
+                              AND corrected_at IS NOT NULL) AS n_corrected,
+           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
+                              AND reverted_at IS NULL
+                              AND corrected_at IS NULL) AS n_standing,
+           COUNT(*) FILTER (WHERE edit_ts > NOW() - %(settle)s::interval) AS n_fresh,
+           percentile_cont(0.5) WITHIN GROUP (
+               ORDER BY EXTRACT(EPOCH FROM (reverted_at - edit_ts)))
+               FILTER (WHERE reverted_at IS NOT NULL AND reverted_at >= edit_ts)
+               AS median_revert_secs,
+           COUNT(*) FILTER (WHERE inferred) AS n_inferred
+      FROM f
+     GROUP BY GROUPING SETS ((grp, indicator_name), (grp))
+"""
+
+
+def fetch_split_outcomes(cur, split, since, settle, user=None):
+    """Rows of (group, indicator or None for the group's subtotal, judged,
+    reverted, corrected, standing, fresh, median_revert_secs, inferred) for
+    `split` 'editor' or 'language'. Language group None = edits with no
+    language. inferred counts rows whose editor type came from the user name
+    (always 0 for the language split)."""
+    editor, lang, inferred = _split_exprs(_flag_columns(cur))
+    if split == 'editor':
+        sql = SPLIT_OUTCOMES_SQL.format(group=editor, inferred=inferred)
+    elif split == 'language':
+        sql = SPLIT_OUTCOMES_SQL.format(group=lang, inferred='FALSE')
+    else:
+        raise ValueError(f"unknown split {split!r}")
+    cur.execute(sql, {'since': since, 'settle': settle, 'user': user,
+                      'ipv4_re': IPV4_USER_RE, 'ipv6_re': IPV6_USER_RE,
+                      'temp_re': TEMP_USER_RE})
+    return cur.fetchall()
+
+
+# Fixed order for editor types; languages go by judged count instead.
+EDITOR_ORDER = {'ip': 0, 'temp': 1, 'registered': 2, 'bot': 3, 'unknown': 4}
+NO_LANGUAGE = '(no language)'
+SPLIT_TITLES = {'editor': 'editor type', 'language': 'language'}
+
+
+def format_split_outcomes(rows, split, since, settle, user=None, limit=None):
+    """Text lines for an editor-type or language split: one subtotal line per
+    group with its indicators indented beneath. The language split keeps the
+    `limit` languages with most judged flags, then edits with no language."""
+    title = SPLIT_TITLES[split]
+    hdr = (f"=== Outcomes by {title} (edits in last {since}, "
+           f"judged after {settle}")
+    if user:
+        hdr += f", user={user}"
+    hdr += ") ==="
+    lines = [hdr]
+    groups = {}
+    for grp, ind, *counts in rows:
+        g = groups.setdefault(grp, {'total': None, 'indicators': []})
+        if ind is None:
+            g['total'] = counts
+        else:
+            g['indicators'].append((ind, counts))
+    groups = {k: v for k, v in groups.items() if v['total'] is not None}
+    if not groups:
+        lines.append("(none)")
+        return lines
+
+    keys = list(groups)
+    omitted = 0
+    if split == 'editor':
+        keys.sort(key=lambda k: (EDITOR_ORDER.get(k, 99), str(k)))
+    else:
+        langs = sorted((k for k in keys if k is not None),
+                       key=lambda k: (-groups[k]['total'][0], k))
+        if limit is not None and len(langs) > limit:
+            omitted = len(langs) - limit
+            langs = langs[:limit]
+        keys = langs + ([None] if None in groups else [])
+
+    lines.append(f"{title + ' / indicator':<32} {'judged':>7} {'reverted':>9} "
+                 f"{'corrected':>10} {'standing':>9} {'resolved':>9} {'fresh':>6} "
+                 f"{'med. revert':>12}")
+    lines.append("-" * 100)
+
+    def row(label, counts):
+        judged, rev, corr, standing, fresh, med = counts[:6]
+        return (f"{label:<32} {judged:>7} {rev:>9} {corr:>10} {standing:>9} "
+                f"{_pct(rev + corr, judged):>9} {fresh:>6} {_duration(med):>12}")
+
+    inferred = 0
+    for k in keys:
+        g = groups[k]
+        label = NO_LANGUAGE if k is None else str(k)
+        lines.append(row(label, g['total']))
+        inferred += g['total'][6]
+        for ind, counts in sorted(g['indicators'], key=lambda x: (-x[1][0], x[0])):
+            lines.append(row('  ' + ind, counts))
+    lines.append("-" * 100)
+    if omitted:
+        lines.append(f"{omitted} more language(s) not shown; raise --limit to see them.")
+    if split == 'language':
+        lines.append("Only label, description and alias edits have a language; "
+                     "statement and sitelink edits are under "
+                     f"{NO_LANGUAGE}.")
+    elif inferred:
+        lines.append(f"{inferred} flag(s) predate stored editor types and are "
+                     "classed by user name, so any bots among them count as "
+                     "registered.")
+    return lines
+
+
+def print_split_outcomes(cur, split, since, settle, user=None, limit=None):
+    rows = fetch_split_outcomes(cur, split, since, settle, user)
+    print("\n".join(format_split_outcomes(rows, split, since, settle, user, limit)))
 
 
 def print_user_rollup(cur, since, limit):

@@ -6,13 +6,111 @@ from datetime import datetime, timezone
 from psycopg.types.json import Jsonb
 
 from stream_state import event_dt
-from utils import parse_edit_comment
+from utils import editor_type, parse_edit_comment
 
 logger = logging.getLogger(__name__)
 
 # How far back to look when matching a "Reverted edits by X" event (no specific
 # revision id) to prior flagged rows by that user on the same item.
 REVERT_LOOKBACK = "1 day"
+
+
+# Columns added after the first release. ensure_flag_columns adds them to an
+# existing table, so a database made from an older create_tables.sql keeps
+# working; rows stored before then have them NULL.
+FLAG_COLUMNS_DDL = """
+ALTER TABLE flagged_events
+    ADD COLUMN IF NOT EXISTS edit_lang VARCHAR(40),
+    ADD COLUMN IF NOT EXISTS editor_type VARCHAR(20)
+"""
+
+
+# Whether record_flag writes edit_lang and editor_type. ensure_flag_columns
+# turns it off when the columns are missing and can't be added (say, the
+# monitor's database role doesn't own the table), so flags are still stored.
+_store_context = True
+
+
+def _has_flag_columns(cur):
+    cur.execute(
+        """
+        SELECT COUNT(*) FROM pg_attribute
+         WHERE attrelid = 'flagged_events'::regclass
+           AND attname IN ('edit_lang', 'editor_type')
+           AND NOT attisdropped
+        """)
+    return cur.fetchone()[0] == 2
+
+
+def ensure_flag_columns(db_pool):
+    """Add any missing flagged_events columns (see FLAG_COLUMNS_DDL). Returns
+    True when the columns exist afterwards. If they are missing and can't be
+    added, logs it and has record_flag store flags without them until
+    create_tables.sql is re-run by the table's owner. Only alters the table
+    when a column is missing, so a restart takes no lock."""
+    global _store_context
+    if not db_pool:
+        return False
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            if not _has_flag_columns(cur):
+                cur.execute(FLAG_COLUMNS_DDL)
+        _store_context = True
+        return True
+    except Exception as e:
+        logger.warning(f"ensure_flag_columns could not add columns: {e}")
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            _store_context = _has_flag_columns(cur)
+    except Exception as e:
+        logger.error(f"ensure_flag_columns check failed: {e}", exc_info=True)
+        _store_context = False
+    if not _store_context:
+        logger.error("flagged_events lacks edit_lang/editor_type; flags are "
+                     "stored without them until create_tables.sql is re-run")
+    return _store_context
+
+
+def flag_context(event):
+    """Language and editor type stored with every flag, for report.py's
+    outcome splits. edit_lang is the language of a label, description or
+    alias edit, else None (statements and sitelinks have no language)."""
+    parsed = parse_edit_comment(event.get('comment') or '')
+    return {
+        'edit_lang': parsed.get('language'),
+        'editor_type': editor_type(event.get('user'), bool(event.get('bot'))),
+    }
+
+
+INSERT_FLAG_SQL = """
+    INSERT INTO flagged_events
+        (rc_id, event_timestamp, item_qid, event_user,
+         indicator_name, indicator_details,
+         revision_old, revision_new, reverted_at,
+         edit_lang, editor_type)
+    SELECT %(rc_id)s::bigint, %(event_ts)s, %(item_qid)s, %(user)s,
+           %(indicator)s::varchar, %(details)s,
+           %(rev_old)s, %(rev_new)s, %(reverted_at)s::timestamptz,
+           %(edit_lang)s, %(editor_type)s
+     WHERE NOT EXISTS (
+           SELECT 1 FROM flagged_events
+            WHERE rc_id = %(rc_id)s::bigint
+              AND indicator_name = %(indicator)s::varchar)
+"""
+# For a table that lacks edit_lang and editor_type (see ensure_flag_columns).
+INSERT_FLAG_SQL_NO_CONTEXT = """
+    INSERT INTO flagged_events
+        (rc_id, event_timestamp, item_qid, event_user,
+         indicator_name, indicator_details,
+         revision_old, revision_new, reverted_at)
+    SELECT %(rc_id)s::bigint, %(event_ts)s, %(item_qid)s, %(user)s,
+           %(indicator)s::varchar, %(details)s,
+           %(rev_old)s, %(rev_new)s, %(reverted_at)s::timestamptz
+     WHERE NOT EXISTS (
+           SELECT 1 FROM flagged_events
+            WHERE rc_id = %(rc_id)s::bigint
+              AND indicator_name = %(indicator)s::varchar)
+"""
 
 
 def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
@@ -36,6 +134,7 @@ def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
         if isinstance(ts, (int, float)) else None
     )
     revision = event.get('revision') or {}
+    context = flag_context(event)
 
     if isinstance(result, dict):
         details_payload = result
@@ -51,25 +150,18 @@ def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
                 # resume with `since` (see stream_state.py) the stream repeats
                 # events we already handled, and they must not double-count.
                 cur.execute(
-                    """
-                    INSERT INTO flagged_events
-                        (rc_id, event_timestamp, item_qid, event_user,
-                         indicator_name, indicator_details,
-                         revision_old, revision_new, reverted_at)
-                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz
-                     WHERE NOT EXISTS (
-                           SELECT 1 FROM flagged_events
-                            WHERE rc_id = %s AND indicator_name = %s)
-                    """,
-                    (
-                        rc_id, event_ts,
-                        event.get('title'), event.get('user'),
-                        indicator_name,
-                        Jsonb(details_payload),
-                        revision.get('old'), revision.get('new'),
-                        reverted_at,
-                        rc_id, indicator_name,
-                    ),
+                    INSERT_FLAG_SQL if _store_context else INSERT_FLAG_SQL_NO_CONTEXT,
+                    {
+                        'rc_id': rc_id, 'event_ts': event_ts,
+                        'item_qid': event.get('title'), 'user': event.get('user'),
+                        'indicator': indicator_name,
+                        'details': Jsonb(details_payload),
+                        'rev_old': revision.get('old'),
+                        'rev_new': revision.get('new'),
+                        'reverted_at': reverted_at,
+                        'edit_lang': context['edit_lang'],
+                        'editor_type': context['editor_type'],
+                    },
                 )
                 return cur.rowcount
     except Exception as e:

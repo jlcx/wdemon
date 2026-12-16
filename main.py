@@ -18,7 +18,7 @@ from indicators import (
 )
 from db import (
     record_flag, mark_reverts, mark_corrections, mark_reverts_from_tags,
-    RevertedRevisions,
+    RevertedRevisions, ensure_flag_columns,
 )
 from stream_state import StreamPositions
 
@@ -198,6 +198,7 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None):
 if __name__ == "__main__":
     # Ensure pywikibot is configured (requires a user-config.py in the same dir)
     pool = ConnectionPool(conninfo=DB_CONNINFO, min_size=1, max_size=4, open=True)
+    ensure_flag_columns(pool)
     need_header = (
         not os.path.exists(CONSTRAINT_LOG_PATH)
         or os.path.getsize(CONSTRAINT_LOG_PATH) == 0
