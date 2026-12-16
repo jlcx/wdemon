@@ -1,9 +1,11 @@
 """Database write helpers for wdemon."""
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
+from stream_state import event_dt
 from utils import parse_edit_comment
 
 logger = logging.getLogger(__name__)
@@ -13,11 +15,12 @@ logger = logging.getLogger(__name__)
 REVERT_LOOKBACK = "1 day"
 
 
-def record_flag(db_pool, event, indicator_name, result):
+def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
     """
     INSERT a triggered indicator into flagged_events, unless a row for the
     same (rc_id, indicator_name) already exists. Returns the number of rows
-    inserted (0 or 1; None when there is nothing to do). Swallows errors
+    inserted (0 or 1; None when there is nothing to do). `reverted_at` is set
+    when the revision is already known to be reverted. Swallows errors
     after logging so DB issues don't stop the monitor.
     """
     if not db_pool:
@@ -52,8 +55,8 @@ def record_flag(db_pool, event, indicator_name, result):
                     INSERT INTO flagged_events
                         (rc_id, event_timestamp, item_qid, event_user,
                          indicator_name, indicator_details,
-                         revision_old, revision_new)
-                    SELECT %s, %s, %s, %s, %s, %s, %s, %s
+                         revision_old, revision_new, reverted_at)
+                    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz
                      WHERE NOT EXISTS (
                            SELECT 1 FROM flagged_events
                             WHERE rc_id = %s AND indicator_name = %s)
@@ -64,6 +67,7 @@ def record_flag(db_pool, event, indicator_name, result):
                         indicator_name,
                         Jsonb(details_payload),
                         revision.get('old'), revision.get('new'),
+                        reverted_at,
                         rc_id, indicator_name,
                     ),
                 )
@@ -73,6 +77,18 @@ def record_flag(db_pool, event, indicator_name, result):
             f"record_flag failed for {indicator_name} on {event.get('title')}: {e}",
             exc_info=True,
         )
+
+
+# Larger than any revision id (BIGINT maximum).
+_MAX_REV = 2**63 - 1
+
+
+def _own_revision(event):
+    """The event's revision id. An edit can only resolve flags on earlier
+    revisions: without this limit, an old edit repeated by a replay would
+    close flags raised after it. No limit when the event has no revision."""
+    rev = (event.get('revision') or {}).get('new')
+    return rev if isinstance(rev, int) else _MAX_REV
 
 
 def mark_corrections(db_pool, event, fired_indicators):
@@ -108,6 +124,7 @@ def mark_corrections(db_pool, event, fired_indicators):
     if not qid:
         return 0
 
+    before_rev = _own_revision(event)
     total = 0
     try:
         with db_pool.connection() as conn, conn.cursor() as cur:
@@ -117,14 +134,15 @@ def mark_corrections(db_pool, event, fired_indicators):
                 cur.execute(
                     """
                     UPDATE flagged_events
-                       SET corrected_at = NOW()
+                       SET corrected_at = COALESCE(%s, NOW())
                      WHERE indicator_name = 'bad_description'
                        AND item_qid = %s
                        AND (indicator_details->>'lang') = %s
+                       AND revision_new < %s
                        AND reverted_at IS NULL
                        AND corrected_at IS NULL
                     """,
-                    (qid, lang),
+                    (event_dt(event), qid, lang, before_rev),
                 )
                 total += cur.rowcount
 
@@ -135,15 +153,16 @@ def mark_corrections(db_pool, event, fired_indicators):
                 cur.execute(
                     """
                     UPDATE flagged_events
-                       SET corrected_at = NOW()
+                       SET corrected_at = COALESCE(%s, NOW())
                      WHERE indicator_name = 'self_reference_added'
                        AND item_qid = %s
                        AND ((indicator_details->>'property_id') = %s
                             OR indicator_details->>'details' LIKE %s)
+                       AND revision_new < %s
                        AND reverted_at IS NULL
                        AND corrected_at IS NULL
                     """,
-                    (qid, pid, f'% {pid} %'),
+                    (event_dt(event), qid, pid, f'% {pid} %', before_rev),
                 )
                 total += cur.rowcount
 
@@ -153,14 +172,15 @@ def mark_corrections(db_pool, event, fired_indicators):
                 cur.execute(
                     """
                     UPDATE flagged_events
-                       SET corrected_at = NOW()
+                       SET corrected_at = COALESCE(%s, NOW())
                      WHERE indicator_name = 'labels_less_consistent'
                        AND item_qid = %s
                        AND (indicator_details->>'lang') = %s
+                       AND revision_new < %s
                        AND reverted_at IS NULL
                        AND corrected_at IS NULL
                     """,
-                    (qid, lang),
+                    (event_dt(event), qid, lang, before_rev),
                 )
                 total += cur.rowcount
         return total
@@ -204,6 +224,7 @@ def mark_reverts(db_pool, event):
     if undone_rev is None and restored_rev is None and action != 'revert':
         return 0
 
+    before_rev = _own_revision(event)
     total = 0
     try:
         with db_pool.connection() as conn, conn.cursor() as cur:
@@ -211,22 +232,23 @@ def mark_reverts(db_pool, event):
                 cur.execute(
                     """
                     UPDATE flagged_events
-                       SET reverted_at = NOW()
+                       SET reverted_at = COALESCE(%s, NOW())
                      WHERE revision_new = %s AND reverted_at IS NULL
                     """,
-                    (undone_rev,),
+                    (event_dt(event), undone_rev),
                 )
                 total += cur.rowcount
             if restored_rev is not None and event.get('title'):
                 cur.execute(
                     """
                     UPDATE flagged_events
-                       SET reverted_at = NOW()
+                       SET reverted_at = COALESCE(%s, NOW())
                      WHERE item_qid = %s
                        AND revision_new > %s
+                       AND revision_new < %s
                        AND reverted_at IS NULL
                     """,
-                    (event['title'], restored_rev),
+                    (event_dt(event), event['title'], restored_rev, before_rev),
                 )
                 total += cur.rowcount
             if action == 'revert':
@@ -236,13 +258,14 @@ def mark_reverts(db_pool, event):
                     cur.execute(
                         f"""
                         UPDATE flagged_events
-                           SET reverted_at = NOW()
+                           SET reverted_at = COALESCE(%s, NOW())
                          WHERE item_qid = %s
                            AND event_user = %s
+                           AND revision_new < %s
                            AND reverted_at IS NULL
                            AND processed_timestamp > NOW() - INTERVAL '{REVERT_LOOKBACK}'
                         """,
-                        (item, reverted_user),
+                        (event_dt(event), item, reverted_user, before_rev),
                     )
                     total += cur.rowcount
         return total
@@ -279,6 +302,37 @@ def reverted_rev_from_tags(event, wiki=WIKIDATA_DB):
     return rev_id if isinstance(rev_id, int) else None
 
 
+class RevertedRevisions:
+    """Revisions recently seen gaining 'mw-reverted', with the time of it.
+
+    During a replay the tags stream can run ahead of recentchange, so the
+    revert arrives before the edit is flagged; mark_reverts_from_tags then has
+    no row to update. record_flag gets the time from here instead.
+
+    In memory only: a restart resumes from the stream furthest behind, which
+    replays the tag events of every edit not handled yet. Beyond `max_size`
+    the oldest entries are dropped.
+    """
+
+    def __init__(self, max_size=500_000):
+        self._seen = OrderedDict()
+        self._max_size = max_size
+
+    def observe(self, event):
+        """Remember the revision if `event` adds 'mw-reverted' to it."""
+        rev_id = reverted_rev_from_tags(event)
+        if rev_id is None:
+            return
+        self._seen[rev_id] = event_dt(event) or datetime.now(timezone.utc)
+        self._seen.move_to_end(rev_id)
+        if len(self._seen) > self._max_size:
+            self._seen.popitem(last=False)
+
+    def get(self, rev_id):
+        """When `rev_id` was reverted, or None if not known to be."""
+        return self._seen.get(rev_id)
+
+
 def mark_reverts_from_tags(db_pool, event):
     """
     Handle a mediawiki.revision-tags-change event: if it adds 'mw-reverted'
@@ -295,10 +349,10 @@ def mark_reverts_from_tags(db_pool, event):
             cur.execute(
                 """
                 UPDATE flagged_events
-                   SET reverted_at = NOW()
+                   SET reverted_at = COALESCE(%s, NOW())
                  WHERE revision_new = %s AND reverted_at IS NULL
                 """,
-                (rev_id,),
+                (event_dt(event), rev_id),
             )
             return cur.rowcount
     except Exception as e:

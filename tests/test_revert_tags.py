@@ -1,5 +1,7 @@
 """Tests for language-independent revert detection from revision-tags-change."""
-from db import added_tags, reverted_rev_from_tags
+from datetime import datetime, timezone
+
+from db import RevertedRevisions, added_tags, reverted_rev_from_tags
 
 
 def _ev(**kw):
@@ -40,3 +42,19 @@ def test_missing_rev_id_ignored():
     ev = _ev()
     del ev['rev_id']
     assert reverted_rev_from_tags(ev) is None
+
+
+def test_reverted_revisions_remembers_event_time():
+    seen = RevertedRevisions()
+    seen.observe(_ev(meta={'dt': '2026-12-14T12:00:00Z'}))
+    seen.observe(_ev(rev_id=7, tags=['mobile edit']))
+    assert seen.get(2530834010) == datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    assert seen.get(7) is None
+
+
+def test_reverted_revisions_drops_oldest():
+    seen = RevertedRevisions(max_size=2)
+    for rev in (1, 2, 3):
+        seen.observe(_ev(rev_id=rev))
+    assert seen.get(1) is None
+    assert seen.get(2) and seen.get(3)

@@ -91,3 +91,70 @@ def test_stream_position_round_trip(pool):
     pos.observe({'meta': {'dt': '2026-12-14T11:00:00Z'}})
     again = StreamPosition(pool, 'test')
     assert again.load() == t
+
+
+T_EDIT = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+T_FIX = T_EDIT + timedelta(minutes=10)
+
+
+def _times(pool):
+    with pool.connection() as conn:
+        return conn.execute(
+            'SELECT reverted_at, corrected_at FROM flagged_events').fetchall()
+
+
+def test_revert_tag_replayed_before_the_edit(pool, monkeypatch):
+    import main
+    monkeypatch.setattr(main, 'ALL_INDICATORS', [main.large_removal])
+    seen = main.RevertedRevisions()
+    tag_ev = {'database': 'wikidatawiki', 'rev_id': 555,
+              'meta': {'dt': T_FIX.isoformat()},
+              'tags': ['mw-reverted'], 'prior_state': {'tags': []}}
+    seen.observe(tag_ev)
+    assert main.mark_reverts_from_tags(pool, tag_ev) == 0
+    edit = _event(rev=555, ts=T_EDIT.timestamp())
+    edit['length'] = {'old': 9000, 'new': 10}
+    main.handle_recentchange(edit, pool, reverted_revisions=seen)
+    assert _times(pool) == [(T_FIX, None)]
+
+
+@pytest.mark.parametrize('comment', [
+    '/* undo:0||555|U */', '/* restore:0||554|U */',
+    'Reverted edits by [[Special:Contributions/U|U]]'])
+def test_comment_reverts_use_event_time(pool, comment):
+    from db import mark_reverts, record_flag
+    record_flag(pool, _event(rev=555), 'large_removal', {'details': 'x'})
+    ev = dict(_event(2, 556, T_FIX.timestamp()), comment=comment)
+    assert mark_reverts(pool, ev) == 1
+    assert _times(pool) == [(T_FIX, None)]
+
+
+@pytest.mark.parametrize('name,details,comment', [
+    ('bad_description', {'lang': 'en'}, '/* wbsetdescription-set:1|en */ x'),
+    ('labels_less_consistent', {'lang': 'en'}, '/* wbsetlabel-set:1|en */ x'),
+    ('self_reference_added', {'property_id': 'P31'},
+     '/* wbsetclaim-update:2||1 */ [[Property:P31]]: [[Q5]]')])
+def test_corrections_use_event_time(pool, name, details, comment):
+    from db import mark_corrections, record_flag
+    record_flag(pool, _event(), name, details)
+    ev = dict(_event(2, 101, T_FIX.timestamp()), comment=comment)
+    assert mark_corrections(pool, ev, set()) == 1
+    assert _times(pool) == [(None, T_FIX)]
+
+
+@pytest.mark.parametrize('name,details,comment', [
+    ('bad_description', {'lang': 'en'}, '/* wbsetdescription-set:1|en */ x'),
+    ('labels_less_consistent', {'lang': 'en'}, '/* wbsetlabel-set:1|en */ x'),
+    ('self_reference_added', {'property_id': 'P31'},
+     '/* wbsetclaim-update:2||1 */ [[Property:P31]]: [[Q5]]'),
+    ('large_removal', {}, '/* restore:0||90|U */'),
+    ('large_removal', {}, 'Reverted edits by [[Special:Contributions/U|U]]')])
+def test_replayed_older_edit_does_not_close_newer_flag(
+        pool, name, details, comment):
+    from db import mark_corrections, mark_reverts, record_flag
+    record_flag(pool, _event(rev=100), name, dict(details, details='x'))
+    older = dict(_event(2, 95), comment=comment)
+    assert mark_corrections(pool, older, set()) == 0
+    assert mark_reverts(pool, older) == 0
+    newer = dict(_event(3, 105), comment=comment)
+    assert mark_corrections(pool, newer, set()) + mark_reverts(pool, newer) == 1

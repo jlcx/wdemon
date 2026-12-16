@@ -16,8 +16,11 @@ from indicators import (
     high_wp_count_removed, labels_less_consistent, time_travel_edge,
     end_before_beginning, constraint_check_candidate,
 )
-from db import record_flag, mark_reverts, mark_corrections, mark_reverts_from_tags
-from stream_state import StreamPosition
+from db import (
+    record_flag, mark_reverts, mark_corrections, mark_reverts_from_tags,
+    RevertedRevisions,
+)
+from stream_state import StreamPositions
 
 logger = logging.getLogger('wdemon')
 
@@ -38,10 +41,13 @@ ALL_INDICATORS = TIER1_INDICATORS + TIER2_INDICATORS + list(MEASUREMENT_INDICATO
 
 # recentchange carries the edits; revision-tags-change tells us, in any UI
 # language, when MediaWiki tags one of them 'mw-reverted'.
-STREAMS = ('recentchange', 'revision-tags-change')
 TAGS_CHANGE_STREAM = 'mediawiki.revision-tags-change'
-# Key in stream_state; change it if STREAMS changes meaning.
-POSITION_NAME = 'wikidatawiki:recentchange+revision-tags-change'
+# Only recentchange has a short alias; the other needs its full name (else 400).
+STREAMS = ('recentchange', TAGS_CHANGE_STREAM)
+# The same streams as named in each event's meta.stream. Each has its own row
+# in stream_state, keyed '<prefix>:<stream>'.
+POSITION_STREAMS = ('mediawiki.recentchange', TAGS_CHANGE_STREAM)
+POSITION_PREFIX = 'wikidatawiki'
 
 CONSTRAINT_LOG_PATH = "constraint_candidates.csv"
 CONSTRAINT_LOG_FIELDS = ("event_ts", "rc_id", "qid", "property_id", "action", "has_qid_value")
@@ -90,8 +96,10 @@ def is_tags_change(event):
     return (event.get('meta') or {}).get('stream') == TAGS_CHANGE_STREAM
 
 
-def handle_recentchange(event, db_pool=None, measurement_writer=None):
-    """Run indicators and revert/correction tracking on one recentchange event."""
+def handle_recentchange(event, db_pool=None, measurement_writer=None,
+                        reverted_revisions=None):
+    """Run indicators and revert/correction tracking on one recentchange event.
+    `reverted_revisions` (RevertedRevisions) covers reverts seen before it."""
     user = event.get('user', 'Unknown User')
     title = event.get('title', 'Unknown Title')
     comment = event.get('comment', 'No comment')
@@ -117,7 +125,9 @@ def handle_recentchange(event, db_pool=None, measurement_writer=None):
         fired.add(indicator.__name__)
         rev = event.get('revision', {}).get('new', '?')
         pywikibot.output(f"  ⚑ {indicator.__name__} [{title} r{rev}]: {result}")
-        record_flag(db_pool, event, indicator.__name__, result)
+        reverted_at = reverted_revisions.get(rev) if reverted_revisions else None
+        record_flag(db_pool, event, indicator.__name__, result,
+                    reverted_at=reverted_at)
 
     corrected = mark_corrections(db_pool, event, fired)
     if corrected:
@@ -138,14 +148,15 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None):
     constraint_check_candidate) are written to `measurement_writer` instead of
     stdout/flagged_events.
 
-    The position of the newest event handled is saved to `stream_state`, and
-    every (re)connection resumes from it with `since`, so a disconnect or a
-    restart no longer drops the edits made in between.
+    The newest event handled on each stream is saved to `stream_state`, and
+    every (re)connection resumes with `since` from the stream furthest behind,
+    so a disconnect or a restart (even during a replay) drops no edits.
     """
     pywikibot.output(">>> Starting Wikidata Recent Changes Monitor...")
 
-    position = StreamPosition(db_pool, POSITION_NAME)
+    position = StreamPositions(db_pool, POSITION_PREFIX, POSITION_STREAMS)
     position.load()
+    reverted_revisions = RevertedRevisions()
 
     while True:
         try:
@@ -163,13 +174,15 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None):
 
             for event in stream:
                 if is_tags_change(event):
+                    reverted_revisions.observe(event)
                     reverted = mark_reverts_from_tags(db_pool, event)
                     if reverted:
                         pywikibot.output(
                             f"  ↩ marked {reverted} row(s) reverted via mw-reverted "
                             f"tag on r{event.get('rev_id')}")
                 elif is_entity_event(event):
-                    handle_recentchange(event, db_pool, measurement_writer)
+                    handle_recentchange(event, db_pool, measurement_writer,
+                                        reverted_revisions)
                 position.observe(event)
 
         except KeyboardInterrupt:

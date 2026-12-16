@@ -7,6 +7,9 @@ EventStreams accepts a `since` timestamp and replays history from there
 `meta.dt` of the newest event we processed in a one-row-per-stream table and
 pass it back, minus a small overlap, whenever the stream is (re)opened.
 
+Streams sharing one connection do not replay in step, so each has its own
+position and the connection resumes from the oldest (see StreamPositions).
+
 Replayed events are harmless: record_flag skips a flag that is already stored
 for the same (rc_id, indicator), and the revert/correction updates only touch
 rows that are still unresolved.
@@ -110,6 +113,12 @@ class StreamPosition:
             cur.execute(STATE_DDL)
             self._ensured = True
 
+    def start_at(self, dt):
+        """Set and save the position if there is none yet."""
+        if self._last_dt is None:
+            self._last_dt = dt
+            self.save()
+
     def load(self):
         """Read the saved position into memory. Returns it (or None)."""
         if not self.db_pool:
@@ -182,3 +191,48 @@ class StreamPosition:
                 f"edits in between are not replayed (run recheck.py for "
                 f"flags already stored)")
         return format_since(since_dt)
+
+
+class StreamPositions:
+    """One StreamPosition per stream read over a shared connection.
+
+    `streams` are the names events carry in `meta.stream`. since() is based on
+    the stream that is furthest behind; the others replay events they already
+    handled, which is harmless (see the module docstring).
+    """
+
+    def __init__(self, db_pool, prefix, streams, **kwargs):
+        self._positions = {
+            s: StreamPosition(db_pool, f'{prefix}:{s}', **kwargs)
+            for s in streams
+        }
+
+    def load(self):
+        for pos in self._positions.values():
+            pos.load()
+
+    def observe(self, event):
+        """Advance the position of the stream the event came from."""
+        stream = (event.get('meta') or {}).get('stream')
+        pos = self._positions.get(stream)
+        if pos is None:
+            logger.warning(f"event from untracked stream {stream!r}")
+            return
+        pos.observe(event)
+
+    def save(self):
+        for pos in self._positions.values():
+            pos.save()
+
+    def since(self, now=None):
+        """`since` string for EventStreams, or None to start live.
+
+        A stream without a position gets one here (the oldest known, or now
+        on a first run). Otherwise an interruption before its first event
+        would resume from the other streams' positions and skip its events."""
+        known = [p for p in self._positions.values() if p.last_dt is not None]
+        oldest = min(known, key=lambda p: p.last_dt) if known else None
+        start = oldest.last_dt if oldest else now or datetime.now(timezone.utc)
+        for pos in self._positions.values():
+            pos.start_at(start)
+        return oldest.since(now=now) if oldest else None
