@@ -12,14 +12,20 @@ CREATE TABLE flagged_events (
     revision_new BIGINT,                       -- New revision ID (if available)
     reverted_at TIMESTAMPTZ,                   -- When a revert/undo of revision_new was observed; NULL = still standing
     corrected_at TIMESTAMPTZ                   -- When a subsequent non-flagging edit on the same slot fixed the content; NULL = not corrected
-    -- Optional: Add an index for faster querying on rc_id or item_qid
+    -- Optional: Add an index for faster querying on rc_id
     -- CREATE INDEX idx_flagged_events_rc_id ON flagged_events(rc_id);
-    -- CREATE INDEX idx_flagged_events_item_qid ON flagged_events(item_qid);
 );
 
 -- Index used by the stream-side revert listener to match an Undo on a specific revision.
 CREATE INDEX idx_flagged_events_revision_new_active
     ON flagged_events(revision_new)
+    WHERE reverted_at IS NULL;
+
+-- Used by mark_corrections / mark_reverts to find an item's open flags; without
+-- it nearly every claim or term edit scans the table. On an existing database
+-- run it once (CREATE INDEX CONCURRENTLY avoids blocking a running monitor).
+CREATE INDEX IF NOT EXISTS idx_flagged_events_item_active
+    ON flagged_events(item_qid)
     WHERE reverted_at IS NULL;
 
 COMMENT ON COLUMN flagged_events.rc_id IS 'RecentChanges ID from Wikimedia stream';
@@ -33,3 +39,16 @@ COMMENT ON COLUMN flagged_events.revision_old IS 'Old revision ID (if available)
 COMMENT ON COLUMN flagged_events.revision_new IS 'New revision ID (if available)';
 COMMENT ON COLUMN flagged_events.reverted_at IS 'Set when a subsequent stream event undoes revision_new; NULL = not yet reverted';
 COMMENT ON COLUMN flagged_events.corrected_at IS 'Set when a subsequent non-flagging edit on the same slot (e.g. (item_qid, lang) for description flags) fixes the content; NULL = not yet corrected';
+-- Used by record_flag's replay check (same rc_id + indicator already stored).
+-- On an existing database, run this once; without it the check scans the table.
+CREATE INDEX IF NOT EXISTS idx_flagged_events_rc_indicator
+    ON flagged_events(rc_id, indicator_name);
+
+-- Newest event handled per stream consumer, so main.py can resume with
+-- EventStreams `since` after a disconnect or restart (see stream_state.py).
+-- main.py also creates this table on first use.
+CREATE TABLE IF NOT EXISTS stream_state (
+    stream_name   TEXT PRIMARY KEY,
+    last_event_dt TIMESTAMPTZ NOT NULL,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
