@@ -7,10 +7,16 @@ logger = logging.getLogger(__name__) # Optional: get logger for this module
 
 # Wikibase joins the auto-summary value and the editor's own summary with ', '
 # (SummaryFormatter). Free-text values never contain wiki markup, so a comma
-# immediately followed by a [[link]] marks the seam. Values themselves may
+# immediately followed by a [[link]] or a #tag (batch tools append e.g.
+# ', #temporary_batch_1797452515218') marks the seam, as does the summary of
+# the LC.js gadget, which repeats the value: ', description ([de]: <value>); ...'.
+# Values themselves may
 # contain commas ('wissenschaftlicher Artikel, 15. August 1991'), so splitting
 # on the first comma alone would truncate legitimate text.
-USER_SUMMARY_SEAM = re.compile(r',\s*(?=\[\[)')
+USER_SUMMARY_SEAM = re.compile(r',\s*(?=\[\[|#[A-Za-z]|description \(\[[a-z-]+\]: )')
+
+# Wikibase language codes: 'en', 'mul', 'simple', 'en-us', 'be-tarask', 'zh-hant'.
+LANGUAGE_CODE_RE = re.compile(r'[a-z]{2,}(?:-[a-z0-9]+)*')
 
 # Actions whose trailing text is a free-text value rather than a rendered claim.
 # Claim summaries join multiple '[[Property:Pxx]]: value' pairs with the same
@@ -197,8 +203,7 @@ def parse_edit_comment(comment_string):
              detail_parts = raw_details.split('|')
              # Language code is often the last part if numbers are present, or the only part
              lang_candidate = detail_parts[-1]
-             # Basic check for 2-3 letter language codes (can be improved)
-             if 2 <= len(lang_candidate) <= 3 and lang_candidate.islower():
+             if LANGUAGE_CODE_RE.fullmatch(lang_candidate):
                   result['language'] = lang_candidate
 
     # --- Check Non-Standard but Common Patterns ---

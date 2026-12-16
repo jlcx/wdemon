@@ -158,3 +158,19 @@ def test_replayed_older_edit_does_not_close_newer_flag(
     assert mark_reverts(pool, older) == 0
     newer = dict(_event(3, 105), comment=comment)
     assert mark_corrections(pool, newer, set()) + mark_reverts(pool, newer) == 1
+
+
+@pytest.mark.parametrize('name,details,comment', [
+    ('bad_description', {'lang': 'be-tarask'},
+     '/* wbsetdescription-remove:1|be-tarask */ the best singer.'),
+    ('self_reference_added', {'property_id': 'P361'},
+     '/* wbremoveclaims-remove:1| */ [[Property:P361]]: [[Q42]]')])
+def test_removing_the_problem_corrects_its_flag(
+        pool, monkeypatch, name, details, comment):
+    import main
+    monkeypatch.setattr(main, 'ALL_INDICATORS',
+                        [main.bad_description, main.self_reference_added])
+    main.record_flag(pool, _event(), name, details)
+    main.handle_recentchange(
+        dict(_event(2, 101, T_FIX.timestamp()), comment=comment), pool)
+    assert _times(pool) == [(None, T_FIX)]
