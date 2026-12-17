@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 import pywikibot
@@ -18,9 +19,10 @@ from indicators import (
 )
 from db import (
     record_flag, mark_reverts, mark_corrections, mark_reverts_from_tags,
-    RevertedRevisions, ensure_flag_columns,
+    RevertedRevisions, ensure_flag_columns, reverted_rev_from_tags,
 )
 from stream_state import StreamPositions
+import revert_risk
 
 logger = logging.getLogger('wdemon')
 
@@ -48,6 +50,20 @@ STREAMS = ('recentchange', TAGS_CHANGE_STREAM)
 # in stream_state, keyed '<prefix>:<stream>'.
 POSITION_STREAMS = ('mediawiki.recentchange', TAGS_CHANGE_STREAM)
 POSITION_PREFIX = 'wikidatawiki'
+
+# Wikimedia's Wikidata revert-risk scores (revert_risk.py). The stream is
+# public; set WDEMON_REVERT_RISK=0 to leave it out. Scores below
+# WDEMON_REVERT_RISK_STORE_MIN (default 0: keep all) aren't stored.
+REVERT_RISK_ENABLED = os.environ.get('WDEMON_REVERT_RISK', '1') != '0'
+REVERT_RISK_STORE_MIN = float(os.environ.get('WDEMON_REVERT_RISK_STORE_MIN', '0') or 0)
+
+
+def stream_names(with_revert_risk=REVERT_RISK_ENABLED):
+    """(streams to request, streams to keep a position for)."""
+    if with_revert_risk:
+        return (STREAMS + (revert_risk.STREAM,),
+                POSITION_STREAMS + (revert_risk.STREAM,))
+    return STREAMS, POSITION_STREAMS
 
 CONSTRAINT_LOG_PATH = "constraint_candidates.csv"
 CONSTRAINT_LOG_FIELDS = ("event_ts", "rc_id", "qid", "property_id", "action", "has_qid_value")
@@ -86,10 +102,55 @@ def _log_measurement(writer, event, result):
     ])
 
 def is_wikidata_event(event):
-    """Both streams we read name the wiki differently: recentchange uses
-    `wiki`, revision-tags-change uses `database`."""
+    """The streams we read name the wiki differently: recentchange uses
+    `wiki`, revision-tags-change `database`, the revert-risk stream
+    `wiki_id`."""
     return (event.get('wiki') == 'wikidatawiki'
-            or event.get('database') == 'wikidatawiki')
+            or event.get('database') == 'wikidatawiki'
+            or event.get('wiki_id') == 'wikidatawiki')
+
+
+class RecentFlags:
+    """Revisions wdemon flagged recently, with their indicators, so a
+    revert-risk score arriving after the edit can be compared at once.
+    In memory only; revert_risk.py's report is the full comparison."""
+
+    def __init__(self, max_size=200_000):
+        self._flags = OrderedDict()
+        self._max_size = max_size
+
+    def add(self, rev_id, indicator):
+        if not isinstance(rev_id, int):
+            return
+        self._flags.setdefault(rev_id, set()).add(indicator)
+        self._flags.move_to_end(rev_id)
+        if len(self._flags) > self._max_size:
+            self._flags.popitem(last=False)
+
+    def get(self, rev_id):
+        return self._flags.get(rev_id)
+
+
+def handle_revert_risk(event, db_pool=None, reverted_revisions=None,
+                       recent_flags=None, store_min=REVERT_RISK_STORE_MIN):
+    """Store a revert-risk score and print a line when it disagrees with
+    wdemon on that revision (see revert_risk.disagreement)."""
+    score = revert_risk.parse_revert_risk(event)
+    if score is None:
+        return None
+    rev = score['rev_id']
+    reverted_at = reverted_revisions.get(rev) if reverted_revisions else None
+    revert_risk.record_revert_risk(db_pool, score, reverted_at=reverted_at,
+                                   store_min=store_min)
+    indicators = recent_flags.get(rev) if recent_flags else None
+    kind = revert_risk.disagreement(score['probability'], bool(indicators))
+    if kind == 'model_only':
+        pywikibot.output(f"  ? revert risk {score['probability']:.2f} with no flag "
+                         f"[{score['item_qid']} r{rev}] by {score['user']}")
+    elif kind == 'wdemon_only':
+        pywikibot.output(f"  ? low revert risk {score['probability']:.2f} on "
+                         f"{', '.join(sorted(indicators))} [{score['item_qid']} r{rev}]")
+    return kind
 
 
 def is_tags_change(event):
@@ -97,9 +158,10 @@ def is_tags_change(event):
 
 
 def handle_recentchange(event, db_pool=None, measurement_writer=None,
-                        reverted_revisions=None):
+                        reverted_revisions=None, recent_flags=None):
     """Run indicators and revert/correction tracking on one recentchange event.
-    `reverted_revisions` (RevertedRevisions) covers reverts seen before it."""
+    `reverted_revisions` (RevertedRevisions) covers reverts seen before it;
+    `recent_flags` (RecentFlags) collects what fired, for handle_revert_risk."""
     user = event.get('user', 'Unknown User')
     title = event.get('title', 'Unknown Title')
     comment = event.get('comment', 'No comment')
@@ -128,6 +190,8 @@ def handle_recentchange(event, db_pool=None, measurement_writer=None,
         reverted_at = reverted_revisions.get(rev) if reverted_revisions else None
         record_flag(db_pool, event, indicator.__name__, result,
                     reverted_at=reverted_at)
+        if recent_flags is not None:
+            recent_flags.add(rev, indicator.__name__)
 
     corrected = mark_corrections(db_pool, event, fired)
     if corrected:
@@ -138,7 +202,8 @@ def handle_recentchange(event, db_pool=None, measurement_writer=None,
         pywikibot.output(f"  ↩ marked {reverted} row(s) reverted via {user}")
 
 
-def run_wikidata_monitor(db_pool=None, measurement_writer=None):
+def run_wikidata_monitor(db_pool=None, measurement_writer=None,
+                         with_revert_risk=REVERT_RISK_ENABLED):
     """
     Consumes the Wikimedia 'recentchange' and 'revision-tags-change' streams
     for Wikidata. recentchange events on entity pages (see ENTITY_NAMESPACES;
@@ -151,17 +216,24 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None):
     The newest event handled on each stream is saved to `stream_state`, and
     every (re)connection resumes with `since` from the stream furthest behind,
     so a disconnect or a restart (even during a replay) drops no edits.
+
+    With `with_revert_risk`, Wikimedia's revert-risk score of each item edit
+    is read too and stored in revert_risk_scores (handle_revert_risk).
     """
     pywikibot.output(">>> Starting Wikidata Recent Changes Monitor...")
 
-    position = StreamPositions(db_pool, POSITION_PREFIX, POSITION_STREAMS)
+    streams, position_streams = stream_names(with_revert_risk)
+    position = StreamPositions(db_pool, POSITION_PREFIX, position_streams)
     position.load()
     reverted_revisions = RevertedRevisions()
+    recent_flags = RecentFlags()
+    if with_revert_risk:
+        revert_risk.ensure_scores_table(db_pool)
 
     while True:
         try:
             since = position.since()
-            stream_kwargs = {'streams': list(STREAMS)}
+            stream_kwargs = {'streams': list(streams)}
             if since:
                 stream_kwargs['since'] = since
             stream = EventStreams(**stream_kwargs)
@@ -180,9 +252,17 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None):
                         pywikibot.output(
                             f"  ↩ marked {reverted} row(s) reverted via mw-reverted "
                             f"tag on r{event.get('rev_id')}")
+                    if with_revert_risk:
+                        rev = reverted_rev_from_tags(event)
+                        if rev is not None:
+                            revert_risk.mark_score_reverted(
+                                db_pool, rev, reverted_revisions.get(rev))
+                elif revert_risk.is_revert_risk_event(event):
+                    handle_revert_risk(event, db_pool, reverted_revisions,
+                                       recent_flags)
                 elif is_entity_event(event):
                     handle_recentchange(event, db_pool, measurement_writer,
-                                        reverted_revisions)
+                                        reverted_revisions, recent_flags)
                 position.observe(event)
 
         except KeyboardInterrupt:
