@@ -264,3 +264,31 @@ def test_flags_still_stored_when_columns_cannot_be_added(pool, monkeypatch):
         rows = conn.execute('SELECT rc_id, editor_type FROM flagged_events '
                             'ORDER BY rc_id').fetchall()
     assert rows == [(1, None), (2, 'ip')]
+
+
+class _DownPool:
+    def connection(self):
+        raise ConnectionError('database is starting up')
+
+
+@pytest.mark.parametrize('columns_exist', [True, False])
+def test_database_down_at_startup_is_rechecked(pool, monkeypatch, columns_exist):
+    import db
+    monkeypatch.setattr(db, '_store_context', None)
+    if not columns_exist:
+        with pool.connection() as conn:
+            conn.execute('ALTER TABLE flagged_events DROP COLUMN edit_lang, '
+                         'DROP COLUMN editor_type')
+    assert db.ensure_flag_columns(_DownPool()) is False
+    assert db.record_flag(pool, _event(), 'large_removal', {}) == 1
+    assert db._store_context is columns_exist
+    if columns_exist:
+        with pool.connection() as conn:
+            row = conn.execute('SELECT editor_type FROM flagged_events').fetchone()
+        assert row == ('registered',)
+
+
+def test_overlong_language_does_not_lose_the_flag(pool):
+    from db import record_flag
+    ev = dict(_event(), comment=f"/* wbsetlabel-set:1|{'a' * 41} */ x")
+    assert record_flag(pool, ev, 'large_removal', {}) == 1

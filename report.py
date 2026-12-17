@@ -324,9 +324,10 @@ def format_split_outcomes(rows, split, since, settle, user=None, limit=None):
     if omitted:
         lines.append(f"{omitted} more language(s) not shown; raise --limit to see them.")
     if split == 'language':
-        lines.append("Only label, description and alias edits have a language; "
-                     "statement and sitelink edits are under "
-                     f"{NO_LANGUAGE}.")
+        lines.append("Only edits to one language's label, description or aliases "
+                     f"have a language. {NO_LANGUAGE} holds the rest: statements, "
+                     "sitelinks, merges, undos, whole-item edits (which may "
+                     "change terms too), and older flags stored without one.")
     elif inferred:
         lines.append(f"{inferred} flag(s) predate stored editor types and are "
                      "classed by user name, so any bots among them count as "

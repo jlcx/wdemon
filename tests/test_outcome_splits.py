@@ -48,6 +48,13 @@ def test_flag_context(comment, user, bot, lang, etype):
     assert flag_context(ev) == {'edit_lang': lang, 'editor_type': etype}
 
 
+def test_flag_context_drops_language_too_long_for_column():
+    for action in ('wbsetlabel-set', 'wbsetaliases-add'):
+        for n, kept in ((40, True), (41, False)):
+            ev = {'comment': f"/* {action}:1|{'a' * n} */ x", 'user': 'U'}
+            assert flag_context(ev)['edit_lang'] == ('a' * n if kept else None)
+
+
 def test_parse_split():
     assert _parse_split('editor,language') == ['editor', 'language']
     assert _parse_split('language, editor, language') == ['language', 'editor']
@@ -105,7 +112,7 @@ def test_language_split_limit_order_and_no_language_last():
     # Most judged first; ties by code; fr dropped by the limit; no-language last.
     assert groups == ['en', 'de', '(no']
     assert any(ln.startswith('1 more language(s) not shown') for ln in lines)
-    assert lines[-1].startswith('Only label, description and alias edits')
+    assert lines[-1].startswith("Only edits to one language's label")
 
 
 def test_split_empty():

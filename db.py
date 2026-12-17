@@ -25,10 +25,15 @@ ALTER TABLE flagged_events
 """
 
 
-# Whether record_flag writes edit_lang and editor_type. ensure_flag_columns
-# turns it off when the columns are missing and can't be added (say, the
-# monitor's database role doesn't own the table), so flags are still stored.
-_store_context = True
+# Width of edit_lang. Real language codes are far shorter; a longer "code" from
+# a malformed comment is dropped, since it would make the whole INSERT fail.
+MAX_LANG_LEN = 40
+
+# Whether record_flag writes edit_lang and editor_type. False when the columns
+# are missing and can't be added (say, the monitor's database role doesn't own
+# the table), so flags are still stored. None = not known yet, e.g. the
+# database was down at startup; record_flag then checks before its next insert.
+_store_context = None
 
 
 def _has_flag_columns(cur):
@@ -45,9 +50,10 @@ def _has_flag_columns(cur):
 def ensure_flag_columns(db_pool):
     """Add any missing flagged_events columns (see FLAG_COLUMNS_DDL). Returns
     True when the columns exist afterwards. If they are missing and can't be
-    added, logs it and has record_flag store flags without them until
-    create_tables.sql is re-run by the table's owner. Only alters the table
-    when a column is missing, so a restart takes no lock."""
+    added, logs it and has record_flag store flags without them until the
+    table's owner re-runs create_tables.sql and the monitor is restarted. If
+    the database can't be reached, record_flag checks again later. Only alters
+    the table when a column is missing, so a restart takes no lock."""
     global _store_context
     if not db_pool:
         return False
@@ -59,15 +65,24 @@ def ensure_flag_columns(db_pool):
         return True
     except Exception as e:
         logger.warning(f"ensure_flag_columns could not add columns: {e}")
+    _store_context = None
     try:
         with db_pool.connection() as conn, conn.cursor() as cur:
-            _store_context = _has_flag_columns(cur)
+            return _check_store_context(cur)
     except Exception as e:
-        logger.error(f"ensure_flag_columns check failed: {e}", exc_info=True)
-        _store_context = False
+        logger.error(f"ensure_flag_columns check failed, will check again when "
+                     f"storing a flag: {e}", exc_info=True)
+        return False
+
+
+def _check_store_context(cur):
+    """Set _store_context from the table's actual columns, and return it."""
+    global _store_context
+    _store_context = _has_flag_columns(cur)
     if not _store_context:
         logger.error("flagged_events lacks edit_lang/editor_type; flags are "
-                     "stored without them until create_tables.sql is re-run")
+                     "stored without them until create_tables.sql is re-run "
+                     "and the monitor restarted")
     return _store_context
 
 
@@ -76,8 +91,11 @@ def flag_context(event):
     outcome splits. edit_lang is the language of a label, description or
     alias edit, else None (statements and sitelinks have no language)."""
     parsed = parse_edit_comment(event.get('comment') or '')
+    lang = parsed.get('language')
+    if lang and len(lang) > MAX_LANG_LEN:
+        lang = None
     return {
-        'edit_lang': parsed.get('language'),
+        'edit_lang': lang,
         'editor_type': editor_type(event.get('user'), bool(event.get('bot'))),
     }
 
@@ -149,8 +167,10 @@ def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
                 # The WHERE NOT EXISTS makes the insert replay-safe: after a
                 # resume with `since` (see stream_state.py) the stream repeats
                 # events we already handled, and they must not double-count.
+                store_context = (_check_store_context(cur)
+                                 if _store_context is None else _store_context)
                 cur.execute(
-                    INSERT_FLAG_SQL if _store_context else INSERT_FLAG_SQL_NO_CONTEXT,
+                    INSERT_FLAG_SQL if store_context else INSERT_FLAG_SQL_NO_CONTEXT,
                     {
                         'rc_id': rc_id, 'event_ts': event_ts,
                         'item_qid': event.get('title'), 'user': event.get('user'),
