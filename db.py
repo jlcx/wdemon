@@ -100,35 +100,28 @@ def flag_context(event):
     }
 
 
-INSERT_FLAG_SQL = """
+def _insert_flag_sql(with_context):
+    """INSERT for record_flag, with or without edit_lang and editor_type."""
+    columns = ", edit_lang, editor_type" if with_context else ""
+    values = ", %(edit_lang)s, %(editor_type)s" if with_context else ""
+    return f"""
     INSERT INTO flagged_events
         (rc_id, event_timestamp, item_qid, event_user,
          indicator_name, indicator_details,
-         revision_old, revision_new, reverted_at,
-         edit_lang, editor_type)
+         revision_old, revision_new, reverted_at{columns})
     SELECT %(rc_id)s::bigint, %(event_ts)s, %(item_qid)s, %(user)s,
            %(indicator)s::varchar, %(details)s,
-           %(rev_old)s, %(rev_new)s, %(reverted_at)s::timestamptz,
-           %(edit_lang)s, %(editor_type)s
+           %(rev_old)s, %(rev_new)s, %(reverted_at)s::timestamptz{values}
      WHERE NOT EXISTS (
            SELECT 1 FROM flagged_events
             WHERE rc_id = %(rc_id)s::bigint
               AND indicator_name = %(indicator)s::varchar)
 """
+
+
+INSERT_FLAG_SQL = _insert_flag_sql(with_context=True)
 # For a table that lacks edit_lang and editor_type (see ensure_flag_columns).
-INSERT_FLAG_SQL_NO_CONTEXT = """
-    INSERT INTO flagged_events
-        (rc_id, event_timestamp, item_qid, event_user,
-         indicator_name, indicator_details,
-         revision_old, revision_new, reverted_at)
-    SELECT %(rc_id)s::bigint, %(event_ts)s, %(item_qid)s, %(user)s,
-           %(indicator)s::varchar, %(details)s,
-           %(rev_old)s, %(rev_new)s, %(reverted_at)s::timestamptz
-     WHERE NOT EXISTS (
-           SELECT 1 FROM flagged_events
-            WHERE rc_id = %(rc_id)s::bigint
-              AND indicator_name = %(indicator)s::varchar)
-"""
+INSERT_FLAG_SQL_NO_CONTEXT = _insert_flag_sql(with_context=False)
 
 
 def record_flag(db_pool, event, indicator_name, result, reverted_at=None):

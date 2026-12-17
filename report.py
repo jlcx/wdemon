@@ -30,7 +30,8 @@ def main():
     ap.add_argument('--since', default='7 days',
                     help="PostgreSQL interval string (default: '7 days')")
     ap.add_argument('--limit', type=int, default=20,
-                    help="Max rows per section (default: 20)")
+                    help="Max users, recent flags and languages (in the "
+                         "language split) to show (default: 20)")
     ap.add_argument('--user', default=None,
                     help="Restrict to one user (skips the rollup section)")
     ap.add_argument('--settle', default='1 day',
@@ -68,15 +69,14 @@ def main():
 # Window and settling use the edit's own time when we have it: flags written
 # while replaying a backlog (stream resume) get a recent processed_timestamp
 # for an older edit.
-OUTCOMES_SQL = """
-    WITH f AS (
-        SELECT indicator_name, reverted_at, corrected_at,
+FLAGS_IN_WINDOW = """\
                COALESCE(event_timestamp, processed_timestamp) AS edit_ts
           FROM flagged_events
          WHERE COALESCE(event_timestamp, processed_timestamp) > NOW() - %(since)s::interval
-           AND (%(user)s::text IS NULL OR event_user = %(user)s::text)
-    )
-    SELECT indicator_name,
+           AND (%(user)s::text IS NULL OR event_user = %(user)s::text)"""
+
+# Counts per group of those flags, shared by every outcomes query.
+OUTCOME_COUNTS = """\
            COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval) AS n_judged,
            COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
                               AND reverted_at IS NOT NULL) AS n_reverted,
@@ -90,7 +90,15 @@ OUTCOMES_SQL = """
            percentile_cont(0.5) WITHIN GROUP (
                ORDER BY EXTRACT(EPOCH FROM (reverted_at - edit_ts)))
                FILTER (WHERE reverted_at IS NOT NULL AND reverted_at >= edit_ts)
-               AS median_revert_secs
+               AS median_revert_secs"""
+
+OUTCOMES_SQL = f"""
+    WITH f AS (
+        SELECT indicator_name, reverted_at, corrected_at,
+{FLAGS_IN_WINDOW}
+    )
+    SELECT indicator_name,
+{OUTCOME_COUNTS}
       FROM f
      GROUP BY indicator_name
      ORDER BY n_judged DESC, indicator_name
@@ -209,33 +217,17 @@ def _split_exprs(columns):
 
 
 # One row per (group, indicator) plus a subtotal per group (indicator NULL),
-# with the same counts as OUTCOMES_SQL. {group} is a fixed expression from
-# _split_exprs, never user input.
-SPLIT_OUTCOMES_SQL = """
+# with the same counts as OUTCOMES_SQL. {group} and {inferred} are filled in by
+# fetch_split_outcomes with fixed expressions from _split_exprs, never user input.
+SPLIT_OUTCOMES_SQL = f"""
     WITH f AS (
         SELECT indicator_name, reverted_at, corrected_at,
-               {group} AS grp,
-               ({inferred}) AS inferred,
-               COALESCE(event_timestamp, processed_timestamp) AS edit_ts
-          FROM flagged_events
-         WHERE COALESCE(event_timestamp, processed_timestamp) > NOW() - %(since)s::interval
-           AND (%(user)s::text IS NULL OR event_user = %(user)s::text)
+               {{group}} AS grp,
+               ({{inferred}}) AS inferred,
+{FLAGS_IN_WINDOW}
     )
     SELECT grp, indicator_name,
-           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval) AS n_judged,
-           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
-                              AND reverted_at IS NOT NULL) AS n_reverted,
-           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
-                              AND reverted_at IS NULL
-                              AND corrected_at IS NOT NULL) AS n_corrected,
-           COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
-                              AND reverted_at IS NULL
-                              AND corrected_at IS NULL) AS n_standing,
-           COUNT(*) FILTER (WHERE edit_ts > NOW() - %(settle)s::interval) AS n_fresh,
-           percentile_cont(0.5) WITHIN GROUP (
-               ORDER BY EXTRACT(EPOCH FROM (reverted_at - edit_ts)))
-               FILTER (WHERE reverted_at IS NOT NULL AND reverted_at >= edit_ts)
-               AS median_revert_secs,
+{OUTCOME_COUNTS},
            COUNT(*) FILTER (WHERE inferred) AS n_inferred
       FROM f
      GROUP BY GROUPING SETS ((grp, indicator_name), (grp))
