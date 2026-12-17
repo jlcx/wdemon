@@ -53,9 +53,21 @@ POSITION_PREFIX = 'wikidatawiki'
 
 # Wikimedia's Wikidata revert-risk scores (revert_risk.py). The stream is
 # public; set WDEMON_REVERT_RISK=0 to leave it out. Scores below
-# WDEMON_REVERT_RISK_STORE_MIN (default 0: keep all) aren't stored.
+# WDEMON_REVERT_RISK_STORE_MIN (default 0: keep all) aren't stored, except on
+# edits wdemon flagged.
 REVERT_RISK_ENABLED = os.environ.get('WDEMON_REVERT_RISK', '1') != '0'
 REVERT_RISK_STORE_MIN = float(os.environ.get('WDEMON_REVERT_RISK_STORE_MIN', '0') or 0)
+
+
+# If Wikimedia renames or withdraws that stream, the server refuses the whole
+# connection. Go on without it and ask again at a reconnect this much later.
+OPTIONAL_RETRY_SECONDS = 3600
+
+
+def is_stream_rejected(error):
+    """True if the server refused the request itself (an unknown stream name
+    gives 400), rather than being busy or unreachable."""
+    return getattr(error, 'status_code', None) in (400, 403, 404, 410)
 
 
 def stream_names(with_revert_risk=REVERT_RISK_ENABLED):
@@ -113,7 +125,7 @@ def is_wikidata_event(event):
 class RecentFlags:
     """Revisions wdemon flagged recently, with their indicators, so a
     revert-risk score arriving after the edit can be compared at once.
-    In memory only; revert_risk.py's report is the full comparison."""
+    In memory only: handle_revert_risk looks in the database for the rest."""
 
     def __init__(self, max_size=200_000):
         self._flags = OrderedDict()
@@ -140,9 +152,11 @@ def handle_revert_risk(event, db_pool=None, reverted_revisions=None,
         return None
     rev = score['rev_id']
     reverted_at = reverted_revisions.get(rev) if reverted_revisions else None
+    indicators = ((recent_flags.get(rev) if recent_flags else None)
+                  or revert_risk.flagged_indicators(db_pool, rev))
+    # A flagged edit's score is always kept: triage and the comparison use it.
     revert_risk.record_revert_risk(db_pool, score, reverted_at=reverted_at,
-                                   store_min=store_min)
-    indicators = recent_flags.get(rev) if recent_flags else None
+                                   store_min=0.0 if indicators else store_min)
     kind = revert_risk.disagreement(score['probability'], bool(indicators))
     if kind == 'model_only':
         pywikibot.output(f"  ? revert risk {score['probability']:.2f} with no flag "
@@ -218,19 +232,25 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None,
     so a disconnect or a restart (even during a replay) drops no edits.
 
     With `with_revert_risk`, Wikimedia's revert-risk score of each item edit
-    is read too and stored in revert_risk_scores (handle_revert_risk).
+    is read too and stored in revert_risk_scores (handle_revert_risk). That
+    stream is optional: it doesn't decide where to resume, and if the server
+    refuses it the others are read without it.
     """
     pywikibot.output(">>> Starting Wikidata Recent Changes Monitor...")
 
-    streams, position_streams = stream_names(with_revert_risk)
-    position = StreamPositions(db_pool, POSITION_PREFIX, position_streams)
+    position_streams = stream_names(with_revert_risk)[1]
+    position = StreamPositions(db_pool, POSITION_PREFIX, position_streams,
+                               optional=(revert_risk.STREAM,))
     position.load()
     reverted_revisions = RevertedRevisions()
     recent_flags = RecentFlags()
     if with_revert_risk:
         revert_risk.ensure_scores_table(db_pool)
+    retry_optional_at = 0.0  # time.monotonic() before which to leave it out
 
     while True:
+        streams = stream_names(
+            with_revert_risk and time.monotonic() >= retry_optional_at)[0]
         try:
             since = position.since()
             stream_kwargs = {'streams': list(streams)}
@@ -272,6 +292,11 @@ def run_wikidata_monitor(db_pool=None, measurement_writer=None,
         except (ConnectionError, Exception) as e:
             position.save()
             pywikibot.error(f"Stream interrupted: {e}")
+            if revert_risk.STREAM in streams and is_stream_rejected(e):
+                retry_optional_at = time.monotonic() + OPTIONAL_RETRY_SECONDS
+                pywikibot.warning(
+                    f"Connecting without {revert_risk.STREAM}, which the server "
+                    "may have refused; revert-risk scores are not being stored.")
             pywikibot.output(">>> Retrying in 10 seconds...")
             time.sleep(10)
 

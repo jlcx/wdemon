@@ -12,7 +12,7 @@ word. It then moves with the editor and the edit:
     the editor is autopatrolled), or trusted user groups: down
   - few edits or a new account at the edit: up; many edits: down
   - the editor's earlier flags that were reverted: up; several earlier
-    flags none of which were reverted: down
+    flags old enough to judge, with none reverted or corrected: down
   - more than one indicator on the same revision: up
   - Wikimedia's revert-risk score for the edit, where there is one
 
@@ -30,8 +30,15 @@ Usage:
     python triage.py --calibration [--since '30 days'] [--settle '1 day']
 """
 import argparse
+import logging
 import math
-from datetime import timezone
+from bisect import bisect_left, bisect_right, insort
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from utils import editor_type
+
+logger = logging.getLogger(__name__)
 
 DB_CONNINFO = "dbname=algae"
 
@@ -53,7 +60,7 @@ WEIGHTS = {
     'account_under_1_day': 0.5,
     'account_under_30_days': 0.25,
     'prior_reverted_each': 0.4,   # per earlier reverted flag, up to 3
-    'prior_clean': -0.3,          # 3+ earlier flags, none reverted
+    'prior_clean': -0.3,          # 3+ settled earlier flags, none resolved
     'extra_indicator_each': 0.3,  # per further indicator on the revision, up to 2
     'revert_risk': 0.5,           # times logit(p), clipped to +-4
 }
@@ -86,7 +93,8 @@ def _aware(dt):
 def score_flag(ctx, base_rate=PRIOR_RATE):
     """(score 0-100, reasons) for one flag. `ctx` keys (all optional):
     editor_type, editor_patrolled, edit_count, registered_at, user_groups,
-    edit_ts, n_prior, n_prior_reverted, n_indicators, probability.
+    edit_ts, n_prior_settled, n_prior_reverted, n_prior_corrected,
+    n_indicators, probability.
     reasons: [(label, log-odds step)] in the order applied."""
     reasons = []
 
@@ -121,13 +129,14 @@ def score_flag(ctx, base_rate=PRIOR_RATE):
         elif age_days < 30:
             step('account <30 days', WEIGHTS['account_under_30_days'])
 
-    n_prior = ctx.get('n_prior') or 0
+    n_settled = ctx.get('n_prior_settled') or 0
     n_prior_rev = ctx.get('n_prior_reverted') or 0
     if n_prior_rev:
         step(f'{n_prior_rev} earlier reverted',
              WEIGHTS['prior_reverted_each'] * min(n_prior_rev, 3))
-    elif n_prior >= 3:
-        step(f'{n_prior} earlier flags, none reverted', WEIGHTS['prior_clean'])
+    elif n_settled >= 3 and not ctx.get('n_prior_corrected'):
+        # Only flags others have had time to act on say anything good.
+        step(f'{n_settled} earlier flags, none reverted', WEIGHTS['prior_clean'])
 
     n_ind = ctx.get('n_indicators') or 1
     if n_ind > 1:
@@ -171,42 +180,27 @@ def fetch_rates(cur, rate_window='30 days', settle='1 day'):
         cur.row_factory = previous
 
 
-# Context for each flag. Earlier flags are by the same editor on earlier
-# edits; with %(as_of_edit)s only reverts already seen at the edit count,
-# so --calibration doesn't use what happened later.
+# Context for each flag, except the editor's earlier flags (_add_history).
+# With %(as_of_edit)s the profile's edit count and groups are left out: they
+# are today's values, and --calibration mustn't use what happened later.
 CONTEXT_SQL = """
     SELECT f.id, f.indicator_name, f.item_qid, f.event_user, f.revision_new,
            COALESCE(f.event_timestamp, f.processed_timestamp) AS edit_ts,
            f.reverted_at, f.corrected_at, f.editor_type, f.editor_patrolled,
            s.probability,
-           COALESCE(s.edit_count, p.edit_count) AS edit_count,
+           COALESCE(s.edit_count, CASE WHEN NOT %(as_of_edit)s
+                                       THEN p.edit_count END) AS edit_count,
            COALESCE(s.registered_at, p.registered_at) AS registered_at,
-           COALESCE(s.user_groups, p.user_groups) AS user_groups,
+           COALESCE(s.user_groups, CASE WHEN NOT %(as_of_edit)s
+                                        THEN p.user_groups END) AS user_groups,
            CASE WHEN s.edit_count IS NOT NULL OR s.registered_at IS NOT NULL
                 THEN 'edit' WHEN p.user_name IS NOT NULL THEN 'now' END
                AS context_from,
-           pri.n_prior, pri.n_prior_reverted,
            (SELECT COUNT(DISTINCT o.indicator_name) FROM flagged_events o
              WHERE o.revision_new = f.revision_new) AS n_indicators
       FROM flagged_events f
       LEFT JOIN revert_risk_scores s ON s.rev_id = f.revision_new
       LEFT JOIN editor_profiles p ON p.user_name = f.event_user
-      LEFT JOIN LATERAL (
-            SELECT COUNT(DISTINCT e.revision_new) AS n_prior,
-                   COUNT(DISTINCT e.revision_new) FILTER (
-                       WHERE e.reverted_at IS NOT NULL
-                         AND (NOT %(as_of_edit)s
-                              OR e.reverted_at <= COALESCE(f.event_timestamp,
-                                                           f.processed_timestamp)))
-                       AS n_prior_reverted
-              FROM flagged_events e
-             WHERE e.event_user = f.event_user
-               AND COALESCE(e.event_timestamp, e.processed_timestamp)
-                   < COALESCE(f.event_timestamp, f.processed_timestamp)
-               AND COALESCE(e.event_timestamp, e.processed_timestamp)
-                   > COALESCE(f.event_timestamp, f.processed_timestamp)
-                     - %(history)s::interval
-      ) pri ON TRUE
      WHERE {where}
 """
 
@@ -217,23 +211,127 @@ JUDGED_WHERE = """COALESCE(f.event_timestamp, f.processed_timestamp)
 IDS_WHERE = "f.id = ANY(%(ids)s)"
 
 
+# Indexes the queries here depend on, also in create_tables.sql.
+INDEXES = {
+    'idx_flagged_events_user': 'event_user',
+    'idx_flagged_events_revision_new': 'revision_new',
+}
+
+
+def ensure_indexes(db_pool):
+    """Create INDEXES that are missing. Building one takes a second or so on
+    a table of a few hundred thousand flags, during which inserts wait."""
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            for name, column in INDEXES.items():
+                cur.execute("SELECT to_regclass(%s) IS NULL", (name,))
+                if cur.fetchone()[0]:
+                    cur.execute(f"CREATE INDEX IF NOT EXISTS {name} "
+                                f"ON flagged_events({column})")
+        return True
+    except Exception as e:
+        logger.warning(f"could not create triage indexes; triage will be slow: {e}")
+        return False
+
+
 def ensure_tables(db_pool):
-    """The tables and columns triage reads, created if missing."""
+    """The tables, columns and indexes triage reads, created if missing."""
     from db import ensure_flag_columns
     from editor_context import ensure_profiles_table
     from revert_risk import ensure_scores_table
     ensure_flag_columns(db_pool)
     ensure_scores_table(db_pool)
-    ensure_profiles_table(db_pool)
+    if ensure_profiles_table(db_pool):  # else the database is likely down
+        ensure_indexes(db_pool)
+
+
+HISTORY_SQL = """
+    SELECT event_user, revision_new,
+           MIN(COALESCE(event_timestamp, processed_timestamp)) AS ts,
+           MIN(reverted_at) AS reverted_at, MIN(corrected_at) AS corrected_at
+      FROM flagged_events
+     WHERE event_user = ANY(%(users)s) AND revision_new IS NOT NULL
+       AND COALESCE(event_timestamp, processed_timestamp)
+           > %(first)s::timestamptz - %(history)s::interval
+     GROUP BY event_user, revision_new
+"""
+
+
+def _count_resolved(prior, key, times, history, as_of_edit):
+    """{t: how many of `prior` before t, within `history`, have `key` set},
+    for ascending `times`. With as_of_edit, only those set by t."""
+    pending = sorted((max(p['ts'], p[key]) if as_of_edit else p['ts'], p['ts'])
+                     for p in prior if p[key] is not None)
+    known, i, out = [], 0, {}
+    for t in times:
+        while i < len(pending) and pending[i][0] <= t:
+            insort(known, pending[i][1])
+            i += 1
+        out[t] = bisect_left(known, t) - bisect_right(known, t - history)
+    return out
+
+
+def _add_history(cur, rows, history, settle, as_of_edit):
+    """Add counts of the same editor's earlier flagged revisions to each row:
+    n_prior, n_prior_settled (at least `settle` old: now, or at the edit with
+    as_of_edit), n_prior_reverted and n_prior_corrected.
+
+    Each editor's flags are read once and counted here. Doing it in SQL per
+    flag reads a busy editor's whole history for every one of their flags."""
+    by_user = defaultdict(list)
+    for r in rows:
+        r.update(n_prior=0, n_prior_settled=0, n_prior_reverted=0,
+                 n_prior_corrected=0)
+        if r['event_user'] is not None and r['edit_ts'] is not None:
+            by_user[r['event_user']].append(r)
+    if not by_user:
+        return
+    cur.execute("SELECT %s::interval AS history, %s::interval AS settle",
+                (history, settle))
+    spans = cur.fetchone()
+    cur.execute(HISTORY_SQL, {
+        'users': list(by_user), 'history': history,
+        'first': min(r['edit_ts'] for rs in by_user.values() for r in rs)})
+    prior_by_user = defaultdict(list)
+    for p in cur.fetchall():
+        prior_by_user[p['event_user']].append(p)
+    now = datetime.now(timezone.utc)
+    for user, flags in by_user.items():
+        prior = prior_by_user[user]
+        stamps = sorted(p['ts'] for p in prior)
+        times = sorted({r['edit_ts'] for r in flags})
+        reverted = _count_resolved(prior, 'reverted_at', times,
+                                   spans['history'], as_of_edit)
+        corrected = _count_resolved(prior, 'corrected_at', times,
+                                    spans['history'], as_of_edit)
+        for r in flags:
+            t = r['edit_ts']
+            first = bisect_right(stamps, t - spans['history'])
+            end = bisect_left(stamps, t)
+            settled_by = (t if as_of_edit else now) - spans['settle']
+            r['n_prior'] = end - first
+            r['n_prior_settled'] = max(
+                0, min(end, bisect_right(stamps, settled_by)) - first)
+            r['n_prior_reverted'] = reverted[t]
+            r['n_prior_corrected'] = corrected[t]
 
 
 def fetch_contexts(cur, where, **params):
+    """A dict per flag matching `where`, with the keys score_flag reads."""
     from psycopg.rows import dict_row
-    params = {'as_of_edit': False, 'history': '90 days', **params}
+    params = {'as_of_edit': False, 'history': '90 days', 'settle': '1 day',
+              **params}
     previous, cur.row_factory = cur.row_factory, dict_row
     try:
         cur.execute(CONTEXT_SQL.format(where=where), params)
-        return cur.fetchall()
+        rows = cur.fetchall()
+        _add_history(cur, rows, params['history'], params['settle'],
+                     params['as_of_edit'])
+        for r in rows:
+            # Flags stored before editor_type existed: go by the user name,
+            # as report.py does (a bot then counts as registered).
+            r['editor_type'] = r['editor_type'] or editor_type(r['event_user'])
+        return rows
     finally:
         cur.row_factory = previous
 
@@ -248,7 +346,7 @@ def score_rows(rows, rates):
 
 def triage_open(cur, since='7 days', rate_window='30 days', settle='1 day'):
     """Open flags on edits within `since`, scored, best first."""
-    rows = fetch_contexts(cur, OPEN_WHERE, since=since)
+    rows = fetch_contexts(cur, OPEN_WHERE, since=since, settle=settle)
     score_rows(rows, fetch_rates(cur, rate_window, settle))
     rows.sort(key=lambda r: -r['triage'])
     return rows
@@ -258,7 +356,7 @@ def triage_ids(cur, ids, rate_window='30 days', settle='1 day'):
     """{flag id: (score, reasons)} for the given flags."""
     if not ids:
         return {}
-    rows = fetch_contexts(cur, IDS_WHERE, ids=list(ids))
+    rows = fetch_contexts(cur, IDS_WHERE, ids=list(ids), settle=settle)
     score_rows(rows, fetch_rates(cur, rate_window, settle))
     return {r['id']: (r['triage'], r['reasons']) for r in rows}
 

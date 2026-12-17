@@ -73,7 +73,7 @@ ALTER TABLE flagged_events
 COMMENT ON COLUMN flagged_events.editor_patrolled IS 'recentchange patrolled flag at the edit (true = autopatrolled editor); NULL when the event did not say';
 
 -- triage.py counts each editor's earlier flags. Without this it scans the
--- table once per flag. On a running monitor use CREATE INDEX CONCURRENTLY.
+-- table. dashboard.py and triage.py create both indexes if missing.
 CREATE INDEX IF NOT EXISTS idx_flagged_events_user
     ON flagged_events(event_user);
 -- Joins from flags to revert-risk scores, and triage's count of indicators
@@ -105,6 +105,13 @@ CREATE TABLE IF NOT EXISTS revert_risk_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_revert_risk_scores_ts
     ON revert_risk_scores(event_timestamp);
+
+-- Revisions seen gaining mw-reverted. Scores can arrive days after the edit;
+-- one whose revert came first is stored as reverted from here.
+CREATE TABLE IF NOT EXISTS reverted_revisions (
+    rev_id      BIGINT PRIMARY KEY,
+    reverted_at TIMESTAMPTZ NOT NULL
+);
 
 -- Editor edit count, registration and groups from the Wikidata API, for
 -- flags the revert-risk stream doesn't cover (editor_context.py). Values at

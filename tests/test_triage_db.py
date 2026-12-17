@@ -241,3 +241,122 @@ def test_refresh_profiles(pool):
     assert result == {'asked': 1, 'stored': 1, 'api_errors': 0}
     # Fresh profiles aren't asked for again.
     assert editor_context.refresh_profiles(pool, s)['asked'] == 0
+
+
+def test_late_score_knows_flags_and_reverts_from_before_a_restart(pool):
+    """No RecentFlags or RevertedRevisions entry, as after a restart."""
+    pytest.importorskip('pywikibot')
+    import main
+    from db import record_flag
+    from revert_risk import ensure_scores_table, mark_score_reverted
+    from tests.test_revert_risk import rr_event
+    ensure_scores_table(pool)
+    when = NOW - timedelta(days=1)
+    record_flag(pool, _event(1, 10), 'large_removal', {})
+    assert mark_score_reverted(pool, 11, when) == 0  # no score yet
+    kinds = [main.handle_revert_risk(rr_event(rev_id=r, p=p), pool,
+                                     recent_flags=main.RecentFlags(), store_min=0.5)
+             for r, p in ((10, 0.05), (11, 0.95), (12, 0.05))]
+    assert kinds == ['wdemon_only', 'model_only', None]
+    with pool.connection() as conn:
+        rows = conn.execute('SELECT rev_id, reverted_at FROM revert_risk_scores '
+                            'ORDER BY rev_id').fetchall()
+    # 10 is below store_min but flagged; 12 is below it and not flagged.
+    assert rows == [(10, None), (11, when)]
+
+
+def test_bands_use_the_same_revert_source_for_both_sides(pool):
+    from db import record_flag
+    from revert_risk import fetch_bands, record_revert_risk
+    # Marked reverted by recheck.py; the monitor missed the tag event.
+    record_flag(pool, _event(1, 10), 'large_removal', {}, reverted_at=NOW)
+    record_revert_risk(pool, _score(10, 0.9))
+    with pool.connection() as conn, conn.cursor() as cur:
+        assert fetch_bands(cur, '7 days', '1 day', 0.8, 0.2) == \
+            [('high', True, 1, 1, 0, 0)]
+
+
+def test_recheck_scores(pool, monkeypatch):
+    import recheck
+    from revert_risk import recheck_scores, record_revert_risk
+    for rev, p in ((10, 0.9), (11, 0.95), (12, 0.1)):
+        record_revert_risk(pool, _score(rev, p))
+    monkeypatch.setattr(recheck, '_api_get', lambda session, params: {
+        'query': {'pages': [{'revisions': [
+            {'revid': int(r), 'tags': ['mw-reverted'] if r == '11' else []}
+            for r in params['revids'].split('|')]}]}})
+    assert recheck_scores(pool, None) == {'checked': 2, 'reverted': 1, 'api_errors': 0}
+    assert recheck_scores(pool, None)['checked'] == 1
+
+
+def test_history_counts_match_per_flag_definition(pool):
+    """The in-memory counts against a direct count for every flag."""
+    import random
+    import triage
+    from db import record_flag
+    rnd = random.Random(1)
+    flags = []
+    for i in range(150):
+        ts = NOW - timedelta(hours=rnd.randrange(1, 24 * 120))
+        rev = 1000 + i
+        user = rnd.choice('AB')
+        done = {k: ts + timedelta(hours=rnd.randrange(1, 400))
+                if rnd.random() < 0.3 else None for k in ('rev', 'corr')}
+        record_flag(pool, dict(_event(i + 1, rev, user=user), timestamp=ts.timestamp()),
+                    'large_removal', {}, reverted_at=done['rev'])
+        with pool.connection() as conn:
+            conn.execute('UPDATE flagged_events SET corrected_at = %s WHERE rc_id = %s',
+                         (done['corr'], i + 1))
+            ts = conn.execute('SELECT event_timestamp FROM flagged_events '
+                              'WHERE rc_id = %s', (i + 1,)).fetchone()[0]
+        flags.append((user, rev, ts, done['rev'], done['corr']))
+    for as_of in (False, True):
+        with pool.connection() as conn, conn.cursor() as cur:
+            rows = triage.fetch_contexts(cur, 'TRUE', as_of_edit=as_of)
+        assert len(rows) == 150
+        for r in rows:
+            t = r['edit_ts']
+            prior = [f for f in flags if f[0] == r['event_user']
+                     and t - timedelta(days=90) < f[2] < t]
+
+            def done(k):
+                return sum(f[k] is not None and (not as_of or f[k] <= t) for f in prior)
+            ref = (t if as_of else NOW) - timedelta(days=1)
+            assert (r['n_prior'], r['n_prior_reverted'], r['n_prior_corrected'],
+                    r['n_prior_settled']) == \
+                (len(prior), done(3), done(4), sum(f[2] <= ref for f in prior))
+
+
+def test_editor_type_from_name_and_profile_not_used_as_of_edit(pool):
+    import triage
+    from db import record_flag
+    record_flag(pool, _event(1, 10, user='192.0.2.5'), 'large_removal', {})
+    record_flag(pool, _event(2, 11, user='P'), 'large_removal', {})
+    with pool.connection() as conn:
+        conn.execute('UPDATE flagged_events SET editor_type = NULL')
+        conn.execute("INSERT INTO editor_profiles (user_name, edit_count, "
+                     "registered_at, user_groups) VALUES ('P', 20000, NOW() - "
+                     "interval '1 year', '{autopatrolled}')")
+        with conn.cursor() as cur:
+            now = {r['rc']: r for r in _by_rev(triage.fetch_contexts(cur, 'TRUE'))}
+            then = {r['rc']: r for r in _by_rev(
+                triage.fetch_contexts(cur, 'TRUE', as_of_edit=True))}
+    assert now[10]['editor_type'] == 'ip' and now[11]['editor_type'] == 'registered'
+    assert now[11]['edit_count'] == 20000 and now[11]['user_groups'] == ['autopatrolled']
+    assert then[11]['edit_count'] is None and then[11]['user_groups'] is None
+    assert then[11]['registered_at'] is not None
+
+
+def _by_rev(rows):
+    return [dict(r, rc=r['revision_new']) for r in rows]
+
+
+def test_missing_indexes_are_created(pool):
+    import triage
+    with pool.connection() as conn:
+        for name in triage.INDEXES:
+            conn.execute(f'DROP INDEX {name}')
+    triage.ensure_tables(pool)
+    with pool.connection() as conn:
+        for name in triage.INDEXES:
+            assert conn.execute('SELECT to_regclass(%s)', (name,)).fetchone()[0]

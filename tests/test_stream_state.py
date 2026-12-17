@@ -192,3 +192,11 @@ def test_positions_ignore_unknown_stream():
     pool = FakePool()
     _positions(pool).observe(_sev('c', NOW))
     assert pool.store['rows'] == {}
+
+
+def test_optional_stream_does_not_hold_back_the_others():
+    pool = FakePool()
+    pool.store['rows'].update({'w:a': NOW, 'w:b': NOW - timedelta(days=5)})
+    pos = StreamPositions(pool, 'w', ('a', 'b'), optional=('b',), save_interval=0)
+    pos.load()
+    assert pos.since(now=NOW) == format_since(NOW - RESUME_OVERLAP)

@@ -367,6 +367,7 @@ function sortRows(rows) {
 
 let pollTimer = null;
 let fetchController = null;
+let fetchStarted = 0;
 
 async function fetchRows({ showRefetch = false } = {}) {
   // Supersede any in-flight request so a slow, stale response can't land
@@ -374,6 +375,7 @@ async function fetchRows({ showRefetch = false } = {}) {
   if (fetchController) fetchController.abort();
   const controller = new AbortController();
   fetchController = controller;
+  fetchStarted = Date.now();
 
   if (showRefetch) document.getElementById("app").classList.add("refetching");
   try {
@@ -400,6 +402,7 @@ async function fetchRows({ showRefetch = false } = {}) {
   } finally {
     if (fetchController === controller) {
       document.getElementById("app").classList.remove("refetching");
+      fetchController = null;
     }
   }
 }
@@ -407,6 +410,9 @@ async function fetchRows({ showRefetch = false } = {}) {
 function schedulePoll() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => {
+    // Let a slow request finish; cancelling it every poll would mean the
+    // page never updates. Give up on one that seems stuck.
+    if (fetchController && Date.now() - fetchStarted < 60000) return;
     if (!document.hidden) fetchRows();
   }, POLL_MS);
 }

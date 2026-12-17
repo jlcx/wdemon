@@ -20,14 +20,19 @@ edit count, registration time and groups as they were at the edit, which
 triage.py uses as editor context.
 
 main.py stores every score in revert_risk_scores (or only those at least
-WDEMON_REVERT_RISK_STORE_MIN), and marks rows reverted from the same
-mw-reverted tag events it uses for flags, so both sides are judged by the
-same outcome.
+WDEMON_REVERT_RISK_STORE_MIN, plus those of flagged edits), and marks rows
+reverted from the same mw-reverted tag events it uses for flags, so both sides
+are judged by the same outcome. Scores can arrive days after the edit, often
+after its revert, so those tag events are kept in reverted_revisions and
+applied when the score is stored.
 
 Usage (the comparison report):
     python revert_risk.py [--since '7 days'] [--settle '1 day']
                           [--high 0.8] [--low 0.2] [--limit 15]
     python revert_risk.py --prune '14 days' [--keep-above 0.5]
+    python revert_risk.py --recheck [--since '7 days'] [--high 0.8]
+        # ask the API about high scores not known to be reverted, for
+        # reverts made while the monitor wasn't running
 """
 import argparse
 import logging
@@ -65,6 +70,10 @@ CREATE TABLE IF NOT EXISTS revert_risk_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_revert_risk_scores_ts
     ON revert_risk_scores(event_timestamp);
+CREATE TABLE IF NOT EXISTS reverted_revisions (
+    rev_id      BIGINT PRIMARY KEY,
+    reverted_at TIMESTAMPTZ NOT NULL
+);
 """
 
 
@@ -141,7 +150,8 @@ _table_ready = False
 
 
 def ensure_scores_table(db_pool):
-    """Create revert_risk_scores if it isn't there. Returns True on success."""
+    """Create revert_risk_scores and reverted_revisions if they aren't there.
+    Returns True on success."""
     global _table_ready
     if not db_pool:
         return False
@@ -163,14 +173,33 @@ INSERT INTO revert_risk_scores
 VALUES (%(rev_id)s, %(item_qid)s, %(event_ts)s, %(user)s, %(probability)s,
         %(model_version)s, %(page_change_kind)s, %(edit_count)s,
         %(registered_at)s, %(user_groups)s, %(is_bot)s, %(is_temp)s,
-        %(reverted_at)s)
+        COALESCE(%(reverted_at)s::timestamptz,
+                 (SELECT r.reverted_at FROM reverted_revisions r
+                   WHERE r.rev_id = %(rev_id)s)))
 ON CONFLICT (rev_id) DO NOTHING
 """
 
 
+def flagged_indicators(db_pool, rev_id):
+    """Set of indicators stored for a revision. Scores can arrive long after
+    the edit, past a restart, so the monitor's memory isn't enough."""
+    if not db_pool:
+        return set()
+    try:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT indicator_name FROM flagged_events "
+                        "WHERE revision_new = %s", (rev_id,))
+            return {r[0] for r in cur.fetchall()}
+    except Exception as e:
+        logger.error(f"flagged_indicators failed for r{rev_id}: {e}", exc_info=True)
+        return set()
+
+
 def record_revert_risk(db_pool, score, reverted_at=None, store_min=0.0):
-    """Store a parsed score. Returns rows inserted (0 when it was already
-    stored, e.g. in a replay, or is below `store_min`). Never raises."""
+    """Store a parsed score, as reverted if `reverted_at` is given or its
+    revert was seen earlier (reverted_revisions). Returns rows inserted (0
+    when it was already stored, e.g. in a replay, or is below `store_min`).
+    Never raises."""
     if not db_pool or score is None or score['probability'] < store_min:
         return 0
     if not _table_ready and not ensure_scores_table(db_pool):
@@ -186,11 +215,21 @@ def record_revert_risk(db_pool, score, reverted_at=None, store_min=0.0):
 
 
 def mark_score_reverted(db_pool, rev_id, when):
-    """Set reverted_at on a stored score whose revision gained mw-reverted."""
+    """Note that a revision gained mw-reverted: on its score if that is stored,
+    and in reverted_revisions for a score still to come. Returns the number of
+    scores updated."""
     if not db_pool or rev_id is None or not _table_ready:
         return 0
     try:
         with db_pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO reverted_revisions (rev_id, reverted_at)
+                VALUES (%s, COALESCE(%s, NOW()))
+                ON CONFLICT (rev_id) DO NOTHING
+                """,
+                (rev_id, when),
+            )
             cur.execute(
                 """
                 UPDATE revert_risk_scores
@@ -224,6 +263,9 @@ def disagreement(probability, flagged, high=DEFAULT_HIGH, low=DEFAULT_LOW):
 # One row per scored or flagged revision in the window, with what each side
 # said and the outcome. Flags without a score (not an item, not scored yet,
 # or monitor without the stream) are kept so coverage can be reported.
+# tag_reverted_at is what the bands compare: for a scored revision only what
+# the score's row knows. Flags have more ways to be marked reverted (undo
+# comments, recheck.py), which would favour flagged edits.
 COMPARISON_CTE = """
     WITH flags AS (
         SELECT revision_new AS rev_id,
@@ -251,6 +293,8 @@ COMPARISON_CTE = """
                COALESCE(f.edit_ts, s.edit_ts) AS edit_ts,
                f.indicators, s.probability,
                COALESCE(s.reverted_at, f.flag_reverted_at) AS reverted_at,
+               CASE WHEN s.rev_id IS NOT NULL THEN s.reverted_at
+                    ELSE f.flag_reverted_at END AS tag_reverted_at,
                f.corrected_at,
                f.rev_id IS NOT NULL AS flagged
           FROM flags f FULL JOIN scores s ON s.rev_id = f.rev_id
@@ -269,9 +313,9 @@ BANDS_SQL = COMPARISON_CTE + """
            COUNT(*) AS n,
            COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval) AS n_judged,
            COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
-                              AND reverted_at IS NOT NULL) AS n_reverted,
+                              AND tag_reverted_at IS NOT NULL) AS n_reverted,
            COUNT(*) FILTER (WHERE edit_ts <= NOW() - %(settle)s::interval
-                              AND reverted_at IS NULL
+                              AND tag_reverted_at IS NULL
                               AND corrected_at IS NOT NULL) AS n_corrected
       FROM joined
      GROUP BY 1, 2
@@ -409,7 +453,11 @@ def format_examples(rows, kind):
 
 def prune(cur, older_than, keep_above):
     """Delete scores older than `older_than` below `keep_above` on revisions
-    wdemon didn't flag. Returns rows deleted."""
+    wdemon didn't flag. Returns rows deleted. Also forgets reverts that old,
+    but never ones under 14 days, whose score may still be on its way."""
+    cur.execute(
+        "DELETE FROM reverted_revisions WHERE reverted_at "
+        "< NOW() - GREATEST(%s::interval, interval '14 days')", (older_than,))
     cur.execute(
         """
         DELETE FROM revert_risk_scores s
@@ -422,6 +470,31 @@ def prune(cur, older_than, keep_above):
         (older_than, keep_above),
     )
     return cur.rowcount
+
+
+def recheck_scores(db_pool, session, since='7 days', high=DEFAULT_HIGH,
+                   limit=2000):
+    """Ask the API whether scored edits of at least `high`, flagged or not,
+    have been reverted without the monitor seeing it. Newest first. Returns
+    {'checked': n, 'reverted': n, 'api_errors': n}."""
+    from recheck import _check_reverted
+    with db_pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT rev_id FROM revert_risk_scores
+             WHERE reverted_at IS NULL AND probability >= %s
+               AND COALESCE(event_timestamp, received_at) > NOW() - %s::interval
+             ORDER BY rev_id DESC LIMIT %s
+            """, (high, since, limit))
+        revs = [r[0] for r in cur.fetchall()]
+    reverted, errors = _check_reverted(
+        session, [{'id': rev, 'revision_new': rev} for rev in revs])
+    if reverted:
+        with db_pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE revert_risk_scores SET reverted_at = NOW() "
+                        "WHERE rev_id = ANY(%s) AND reverted_at IS NULL",
+                        (list(reverted),))
+    return {'checked': len(revs), 'reverted': len(reverted), 'api_errors': errors}
 
 
 def main():
@@ -439,12 +512,22 @@ def main():
     ap.add_argument('--prune', metavar='INTERVAL',
                     help="Instead of reporting, delete scores older than this "
                          "below --keep-above on unflagged revisions")
+    ap.add_argument('--recheck', action='store_true',
+                    help="Instead of reporting, ask the API which scores of at "
+                         "least --high were reverted unseen")
     ap.add_argument('--keep-above', type=float, default=DEFAULT_HIGH)
     args = ap.parse_args()
 
     pool = ConnectionPool(conninfo=DB_CONNINFO, min_size=1, max_size=2, open=True)
     try:
         ensure_scores_table(pool)
+        if args.recheck:
+            import requests
+            from recheck import USER_AGENT
+            session = requests.Session()
+            session.headers['User-Agent'] = USER_AGENT
+            print(recheck_scores(pool, session, args.since, args.high))
+            return
         with pool.connection() as conn, conn.cursor() as cur:
             if args.prune:
                 print(f"Deleted {prune(cur, args.prune, args.keep_above)} scores.")

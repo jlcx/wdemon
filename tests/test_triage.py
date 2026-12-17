@@ -58,9 +58,18 @@ def test_bot_goes_down():
 def test_prior_flags():
     s_rev, r = score_flag({'n_prior': 5, 'n_prior_reverted': 5})
     assert r == [('5 earlier reverted', pytest.approx(1.2))]
-    s_clean, r = score_flag({'n_prior': 4, 'n_prior_reverted': 0})
+    s_clean, r = score_flag({'n_prior': 4, 'n_prior_settled': 4,
+                             'n_prior_reverted': 0})
     assert r[0][0] == '4 earlier flags, none reverted'
     assert s_rev > 100 * PRIOR_RATE > s_clean
+
+
+@pytest.mark.parametrize('ctx', [
+    {'n_prior': 9, 'n_prior_settled': 2},                         # a burst
+    {'n_prior': 4, 'n_prior_settled': 4, 'n_prior_corrected': 1},
+])
+def test_prior_flags_not_clean(ctx):
+    assert score_flag(ctx)[1] == []
 
 
 def test_revert_risk_moves_the_score_both_ways():

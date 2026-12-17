@@ -42,3 +42,29 @@ def test_recent_flags_is_bounded():
     assert flags.get(1) is None and flags.get(3) == {'x'}
     flags.add('?', 'x')  # handle_recentchange's placeholder revision
     assert flags.get('?') is None
+
+
+class _Rejected(OSError):
+    status_code = 400
+
+
+@pytest.mark.parametrize('error,second_has_optional', [
+    (_Rejected('unknown stream'), False), (OSError('network down'), True)])
+def test_monitor_goes_on_without_a_rejected_stream(monkeypatch, error,
+                                                   second_has_optional):
+    asked = []
+
+    class FakeStreams:
+        def __init__(self, streams, since=None):
+            asked.append(revert_risk.STREAM in streams)
+
+        def register_filter(self, f):
+            pass
+
+        def __iter__(self):
+            raise error if len(asked) == 1 else KeyboardInterrupt
+
+    monkeypatch.setattr(main, 'EventStreams', FakeStreams)
+    monkeypatch.setattr(main.time, 'sleep', lambda s: None)
+    main.run_wikidata_monitor(with_revert_risk=True)
+    assert asked == [True, second_has_optional]
