@@ -239,6 +239,32 @@ def parse_edit_comment(comment_string):
     result['is_standard'] = is_standard
     return result
 
+# Who made an edit, for splitting outcomes by editor type. The patterns use
+# only syntax that PostgreSQL's `~` reads the same way, so report.py can
+# classify rows stored before editor_type was recorded by the same rules.
+EDITOR_TYPES = ('bot', 'ip', 'temp', 'registered', 'unknown')
+# MediaWiki shows IPv4 editors as dotted quads and IPv6 editors in full,
+# upper-case form ('2001:DB8:0:0:8:800:200C:417A'); short forms pass too.
+IPV4_USER_RE = r'^[0-9]{1,3}([.][0-9]{1,3}){3}$'
+IPV6_USER_RE = r'^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$'
+# Temporary accounts are named '~' + year + serial, e.g. '~2025-31140-08'.
+TEMP_USER_RE = r'^~[0-9]{4}-'
+
+
+def editor_type(user, bot=False):
+    """'bot' (the event's bot flag), 'ip', 'temp' (temporary account),
+    'registered' or 'unknown' (no user name)."""
+    if bot:
+        return 'bot'
+    if not user:
+        return 'unknown'
+    if re.match(IPV4_USER_RE, user) or re.match(IPV6_USER_RE, user):
+        return 'ip'
+    if re.match(TEMP_USER_RE, user):
+        return 'temp'
+    return 'registered'
+
+
 # --- Example Usage (for testing) ---
 if __name__ == '__main__':
     comments = [

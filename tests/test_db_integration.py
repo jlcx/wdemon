@@ -174,3 +174,121 @@ def test_removing_the_problem_corrects_its_flag(
     main.handle_recentchange(
         dict(_event(2, 101, T_FIX.timestamp()), comment=comment), pool)
     assert _times(pool) == [(None, T_FIX)]
+
+
+def _split(rows):
+    """{(group, indicator): (judged, reverted, corrected, standing, fresh, inferred)}"""
+    return {(g, i): tuple(c[:5]) + (c[6],) for g, i, *c in rows}
+
+
+def test_record_flag_stores_language_and_editor_type(pool):
+    from db import record_flag
+    ev = dict(_event(), user='192.0.2.1',
+              comment='/* wbsetdescription-add:1|de */ bester Sänger')
+    record_flag(pool, ev, 'bad_description', {'lang': 'de'})
+    record_flag(pool, dict(_event(2, 101), bot=True), 'large_removal', {})
+    with pool.connection() as conn:
+        rows = conn.execute('SELECT rc_id, edit_lang, editor_type FROM '
+                            'flagged_events ORDER BY rc_id').fetchall()
+    assert rows == [(1, 'de', 'ip'), (2, None, 'bot')]
+
+
+def test_split_outcomes_mix_stored_and_older_rows(pool):
+    from db import record_flag
+    from report import fetch_split_outcomes
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    term = '/* wbsetlabel-set:1|fr */ x'
+    record_flag(pool, dict(_event(1, 10, old), user='~2026-10001-01',
+                           comment=term), 'labels_less_consistent', {'lang': 'fr'})
+    record_flag(pool, dict(_event(2, 11, old), user='Bot', bot=True),
+                'large_removal', {})
+    record_flag(pool, dict(_event(3, 12), user='A', comment=term),
+                'labels_less_consistent', {'lang': 'fr'})  # fresh
+    # Rows stored before the columns existed: editor type from the user
+    # name, language from the details.
+    record_flag(pool, dict(_event(4, 13, old), user='2001:DB8:0:0:8:800:200C:417A'),
+                'bad_description', {'lang': 'en'})
+    record_flag(pool, dict(_event(5, 14, old), user='Bot'), 'large_removal', {})
+    with pool.connection() as conn:
+        conn.execute("UPDATE flagged_events SET edit_lang = NULL, editor_type = NULL "
+                     "WHERE rc_id IN (4, 5)")
+        conn.execute("UPDATE flagged_events SET reverted_at = "
+                     "event_timestamp + interval '1 hour' WHERE rc_id IN (1, 4)")
+        with conn.cursor() as cur:
+            editor = _split(fetch_split_outcomes(cur, 'editor', '7 days', '1 day'))
+            lang = _split(fetch_split_outcomes(cur, 'language', '7 days', '1 day'))
+    assert editor[('temp', None)] == (1, 1, 0, 0, 0, 0)
+    assert editor[('ip', 'bad_description')] == (1, 1, 0, 0, 0, 1)
+    assert editor[('bot', None)] == (1, 0, 0, 1, 0, 0)
+    assert editor[('registered', None)] == (1, 0, 0, 1, 1, 1)
+    assert lang[('fr', None)] == (1, 1, 0, 0, 1, 0)
+    assert lang[('en', 'bad_description')] == (1, 1, 0, 0, 0, 0)
+    assert lang[(None, 'large_removal')] == (2, 0, 0, 2, 0, 0)
+
+
+def test_split_outcomes_before_columns_exist(pool):
+    from db import ensure_flag_columns, record_flag
+    from report import fetch_split_outcomes
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    with pool.connection() as conn:
+        conn.execute('ALTER TABLE flagged_events DROP COLUMN edit_lang, '
+                     'DROP COLUMN editor_type')
+        conn.execute("INSERT INTO flagged_events (rc_id, event_timestamp, "
+                     "event_user, indicator_name, indicator_details) VALUES "
+                     "(1, to_timestamp(%s), '192.0.2.9', 'bad_description', "
+                     "'{\"lang\": \"nl\"}')", (old,))
+        with conn.cursor() as cur:
+            editor = _split(fetch_split_outcomes(cur, 'editor', '7 days', '1 day'))
+            lang = _split(fetch_split_outcomes(cur, 'language', '7 days', '1 day'))
+    assert editor[('ip', None)] == (1, 0, 0, 1, 0, 1)
+    assert lang[('nl', None)] == (1, 0, 0, 1, 0, 0)
+    assert ensure_flag_columns(pool)
+    assert record_flag(pool, dict(_event(2, 20), user='X'), 'large_removal', {}) == 1
+
+
+def test_flags_still_stored_when_columns_cannot_be_added(pool, monkeypatch):
+    import db
+    with pool.connection() as conn:
+        conn.execute('ALTER TABLE flagged_events DROP COLUMN edit_lang, '
+                     'DROP COLUMN editor_type')
+    # Stand-in for an ALTER the monitor's role isn't allowed to run.
+    monkeypatch.setattr(db, 'FLAG_COLUMNS_DDL', 'SELECT no_such_column')
+    monkeypatch.setattr(db, '_store_context', True)
+    assert db.ensure_flag_columns(pool) is False
+    assert db.record_flag(pool, _event(), 'large_removal', {}) == 1
+    monkeypatch.undo()
+    assert db.ensure_flag_columns(pool) is True
+    assert db.record_flag(pool, dict(_event(2, 101), user='192.0.2.1'),
+                          'large_removal', {}) == 1
+    with pool.connection() as conn:
+        rows = conn.execute('SELECT rc_id, editor_type FROM flagged_events '
+                            'ORDER BY rc_id').fetchall()
+    assert rows == [(1, None), (2, 'ip')]
+
+
+class _DownPool:
+    def connection(self):
+        raise ConnectionError('database is starting up')
+
+
+@pytest.mark.parametrize('columns_exist', [True, False])
+def test_database_down_at_startup_is_rechecked(pool, monkeypatch, columns_exist):
+    import db
+    monkeypatch.setattr(db, '_store_context', None)
+    if not columns_exist:
+        with pool.connection() as conn:
+            conn.execute('ALTER TABLE flagged_events DROP COLUMN edit_lang, '
+                         'DROP COLUMN editor_type')
+    assert db.ensure_flag_columns(_DownPool()) is False
+    assert db.record_flag(pool, _event(), 'large_removal', {}) == 1
+    assert db._store_context is columns_exist
+    if columns_exist:
+        with pool.connection() as conn:
+            row = conn.execute('SELECT editor_type FROM flagged_events').fetchone()
+        assert row == ('registered',)
+
+
+def test_overlong_language_does_not_lose_the_flag(pool):
+    from db import record_flag
+    ev = dict(_event(), comment=f"/* wbsetlabel-set:1|{'a' * 41} */ x")
+    assert record_flag(pool, ev, 'large_removal', {}) == 1

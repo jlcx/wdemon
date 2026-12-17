@@ -11,7 +11,9 @@ CREATE TABLE flagged_events (
     revision_old BIGINT,                       -- Old revision ID (if available)
     revision_new BIGINT,                       -- New revision ID (if available)
     reverted_at TIMESTAMPTZ,                   -- When a revert/undo of revision_new was observed; NULL = still standing
-    corrected_at TIMESTAMPTZ                   -- When a subsequent non-flagging edit on the same slot fixed the content; NULL = not corrected
+    corrected_at TIMESTAMPTZ,                  -- When a subsequent non-flagging edit on the same slot fixed the content; NULL = not corrected
+    edit_lang VARCHAR(40),                     -- Language of a label/description/alias edit; NULL for statements, sitelinks, other edits
+    editor_type VARCHAR(20)                    -- 'bot', 'ip', 'temp', 'registered' or 'unknown' (utils.editor_type)
     -- Optional: Add an index for faster querying on rc_id
     -- CREATE INDEX idx_flagged_events_rc_id ON flagged_events(rc_id);
 );
@@ -52,3 +54,13 @@ CREATE TABLE IF NOT EXISTS stream_state (
     last_event_dt TIMESTAMPTZ NOT NULL,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Language and editor type of each flag, for report.py's outcome splits.
+-- On an existing database run this once (main.py also runs it at startup);
+-- rows stored before it have both NULL, and report.py falls back to
+-- indicator_details->>'lang' and the user name for them.
+ALTER TABLE flagged_events
+    ADD COLUMN IF NOT EXISTS edit_lang VARCHAR(40),
+    ADD COLUMN IF NOT EXISTS editor_type VARCHAR(20);
+COMMENT ON COLUMN flagged_events.edit_lang IS 'Language of a label, description or alias edit (from the edit comment); NULL otherwise';
+COMMENT ON COLUMN flagged_events.editor_type IS 'bot, ip, temp, registered or unknown, at the time of the edit';
