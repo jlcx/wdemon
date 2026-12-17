@@ -21,16 +21,20 @@ REVERT_LOOKBACK = "1 day"
 FLAG_COLUMNS_DDL = """
 ALTER TABLE flagged_events
     ADD COLUMN IF NOT EXISTS edit_lang VARCHAR(40),
-    ADD COLUMN IF NOT EXISTS editor_type VARCHAR(20)
+    ADD COLUMN IF NOT EXISTS editor_type VARCHAR(20),
+    ADD COLUMN IF NOT EXISTS editor_patrolled BOOLEAN
 """
+# The columns record_flag writes besides the original ones. All must exist
+# for it to write any of them.
+FLAG_CONTEXT_COLUMNS = ('edit_lang', 'editor_type', 'editor_patrolled')
 
 
 # Width of edit_lang. Real language codes are far shorter; a longer "code" from
 # a malformed comment is dropped, since it would make the whole INSERT fail.
 MAX_LANG_LEN = 40
 
-# Whether record_flag writes edit_lang and editor_type. False when the columns
-# are missing and can't be added (say, the monitor's database role doesn't own
+# Whether record_flag writes FLAG_CONTEXT_COLUMNS. False when any of them is
+# missing and can't be added (say, the monitor's database role doesn't own
 # the table), so flags are still stored. None = not known yet, e.g. the
 # database was down at startup; record_flag then checks before its next insert.
 _store_context = None
@@ -41,10 +45,10 @@ def _has_flag_columns(cur):
         """
         SELECT COUNT(*) FROM pg_attribute
          WHERE attrelid = 'flagged_events'::regclass
-           AND attname IN ('edit_lang', 'editor_type')
+           AND attname = ANY(%s)
            AND NOT attisdropped
-        """)
-    return cur.fetchone()[0] == 2
+        """, (list(FLAG_CONTEXT_COLUMNS),))
+    return cur.fetchone()[0] == len(FLAG_CONTEXT_COLUMNS)
 
 
 def ensure_flag_columns(db_pool):
@@ -80,30 +84,38 @@ def _check_store_context(cur):
     global _store_context
     _store_context = _has_flag_columns(cur)
     if not _store_context:
-        logger.error("flagged_events lacks edit_lang/editor_type; flags are "
+        logger.error("flagged_events lacks some of "
+                     f"{', '.join(FLAG_CONTEXT_COLUMNS)}; flags are "
                      "stored without them until create_tables.sql is re-run "
                      "and the monitor restarted")
     return _store_context
 
 
 def flag_context(event):
-    """Language and editor type stored with every flag, for report.py's
-    outcome splits. edit_lang is the language of a label, description or
-    alias edit, else None (statements and sitelinks have no language)."""
+    """Language and editor context stored with every flag, for report.py's
+    outcome splits and triage.py's ranking. edit_lang is the language of a
+    label, description or alias edit, else None (statements and sitelinks
+    have no language). editor_patrolled is recentchange's `patrolled` at the
+    time of the edit: True when MediaWiki marked the edit patrolled as it was
+    saved, which on Wikidata means the editor is autopatrolled (or a bot or
+    admin); None when the event doesn't say."""
     parsed = parse_edit_comment(event.get('comment') or '')
+    patrolled = event.get('patrolled')
     lang = parsed.get('language')
     if lang and len(lang) > MAX_LANG_LEN:
         lang = None
     return {
         'edit_lang': lang,
         'editor_type': editor_type(event.get('user'), bool(event.get('bot'))),
+        'editor_patrolled': patrolled if isinstance(patrolled, bool) else None,
     }
 
 
 def _insert_flag_sql(with_context):
-    """INSERT for record_flag, with or without edit_lang and editor_type."""
-    columns = ", edit_lang, editor_type" if with_context else ""
-    values = ", %(edit_lang)s, %(editor_type)s" if with_context else ""
+    """INSERT for record_flag, with or without FLAG_CONTEXT_COLUMNS."""
+    columns = "".join(f", {c}" for c in FLAG_CONTEXT_COLUMNS) if with_context else ""
+    values = ("".join(f", %({c})s" for c in FLAG_CONTEXT_COLUMNS)
+              if with_context else "")
     return f"""
     INSERT INTO flagged_events
         (rc_id, event_timestamp, item_qid, event_user,
@@ -120,7 +132,7 @@ def _insert_flag_sql(with_context):
 
 
 INSERT_FLAG_SQL = _insert_flag_sql(with_context=True)
-# For a table that lacks edit_lang and editor_type (see ensure_flag_columns).
+# For a table that lacks FLAG_CONTEXT_COLUMNS (see ensure_flag_columns).
 INSERT_FLAG_SQL_NO_CONTEXT = _insert_flag_sql(with_context=False)
 
 
@@ -172,8 +184,7 @@ def record_flag(db_pool, event, indicator_name, result, reverted_at=None):
                         'rev_old': revision.get('old'),
                         'rev_new': revision.get('new'),
                         'reverted_at': reverted_at,
-                        'edit_lang': context['edit_lang'],
-                        'editor_type': context['editor_type'],
+                        **context,
                     },
                 )
                 return cur.rowcount

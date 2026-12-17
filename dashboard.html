@@ -317,6 +317,7 @@ const COLUMNS = [
   { key: "indicator", label: "Indicator",  cls: "t-ind" },
   { key: "item",      label: "Item",       cls: "t-item" },
   { key: "user",      label: "User",       cls: "t-user" },
+  { key: "triage",    label: "Triage",     cls: "t-score" },
   { key: "score",     label: "Score",      cls: "t-score" },
   { key: "details",   label: "Details",    cls: "t-details", nosort: true },
   { key: "status",    label: "Status",     cls: "t-status" },
@@ -329,6 +330,7 @@ const SORT_ACCESSORS = {
   item:      r => r.item_qid || "",
   user:      r => r.event_user || "",
   score:     r => (r.score == null ? null : r.score),
+  triage:    r => (r.triage == null ? null : r.triage),
   status:    r => rowStatus(r),
 };
 
@@ -365,6 +367,7 @@ function sortRows(rows) {
 
 let pollTimer = null;
 let fetchController = null;
+let fetchStarted = 0;
 
 async function fetchRows({ showRefetch = false } = {}) {
   // Supersede any in-flight request so a slow, stale response can't land
@@ -372,6 +375,7 @@ async function fetchRows({ showRefetch = false } = {}) {
   if (fetchController) fetchController.abort();
   const controller = new AbortController();
   fetchController = controller;
+  fetchStarted = Date.now();
 
   if (showRefetch) document.getElementById("app").classList.add("refetching");
   try {
@@ -398,6 +402,7 @@ async function fetchRows({ showRefetch = false } = {}) {
   } finally {
     if (fetchController === controller) {
       document.getElementById("app").classList.remove("refetching");
+      fetchController = null;
     }
   }
 }
@@ -405,6 +410,9 @@ async function fetchRows({ showRefetch = false } = {}) {
 function schedulePoll() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => {
+    // Let a slow request finish; cancelling it every poll would mean the
+    // page never updates. Give up on one that seems stuck.
+    if (fetchController && Date.now() - fetchStarted < 60000) return;
     if (!document.hidden) fetchRows();
   }, POLL_MS);
 }
@@ -558,7 +566,8 @@ function renderHead() {
         } else {
           state.sort = {
             key: col.key,
-            dir: (col.key === "time" || col.key === "score") ? "desc" : "asc",
+            dir: (col.key === "time" || col.key === "score" || col.key === "triage")
+              ? "desc" : "asc",
           };
         }
         render();
@@ -606,6 +615,9 @@ function renderTable() {
     } else tdUser.textContent = "—";
     tr.append(tdUser);
 
+    const tdTriage = el("td", "t-score", r.triage == null ? "—" : r.triage.toFixed(0));
+    if (r.triage_why) tdTriage.title = r.triage_why;
+    tr.append(tdTriage);
     tr.append(el("td", "t-score", r.score == null ? "—" : r.score.toFixed(2)));
     tr.append(el("td", "t-details", detailsSummary(r)));
 

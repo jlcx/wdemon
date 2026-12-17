@@ -45,7 +45,8 @@ def test_patterns_avoid_python_only_syntax():
 ])
 def test_flag_context(comment, user, bot, lang, etype):
     ev = {'comment': comment, 'user': user, 'bot': bot}
-    assert flag_context(ev) == {'edit_lang': lang, 'editor_type': etype}
+    assert flag_context(ev) == {'edit_lang': lang, 'editor_type': etype,
+                                'editor_patrolled': None}
 
 
 def test_flag_context_drops_language_too_long_for_column():

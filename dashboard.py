@@ -19,7 +19,12 @@ from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+import logging
+
+import triage
 from recheck import DEFAULT_MAX_ROWS, recheck_flags
+
+logger = logging.getLogger(__name__)
 
 DB_CONNINFO = "dbname=algae"
 HTML_PATH = Path(__file__).parent / "dashboard.html"
@@ -33,6 +38,7 @@ pool = ConnectionPool(conninfo=DB_CONNINFO, min_size=1, max_size=4, open=False)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pool.open()
+    triage.ensure_tables(pool)
     try:
         yield
     finally:
@@ -51,11 +57,14 @@ def index():
 def flags(
     since_hours: float = Query(24, gt=0, le=24 * 90),
     limit: int = Query(5000, gt=0, le=MAX_ROWS),
+    with_triage: bool = Query(True),
 ):
     """
     Flagged events within the last `since_hours`, newest first.
     `score` is pulled out of indicator_details when present (currently only
-    bad_description emits one); null otherwise.
+    bad_description emits one); null otherwise. `triage` is triage.py's
+    0-100 score and `triage_why` its largest reasons (null when
+    with_triage=false or it couldn't be computed).
     """
     with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -72,8 +81,18 @@ def flags(
             (since_hours * 3600, limit),
         )
         rows = cur.fetchall()
+        scores = {}
+        if with_triage and rows:
+            try:
+                scores = triage.triage_ids(cur, [r["id"] for r in rows])
+            except Exception as e:
+                logger.warning(f"triage failed: {e}")
+                conn.rollback()
 
     for r in rows:
+        score, reasons = scores.get(r["id"], (None, None))
+        r["triage"] = round(score, 1) if score is not None else None
+        r["triage_why"] = triage.format_reasons(reasons) if reasons else None
         for k in ("event_timestamp", "processed_timestamp",
                   "reverted_at", "corrected_at"):
             if r[k] is not None:

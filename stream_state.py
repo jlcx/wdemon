@@ -199,9 +199,15 @@ class StreamPositions:
     `streams` are the names events carry in `meta.stream`. since() is based on
     the stream that is furthest behind; the others replay events they already
     handled, which is harmless (see the module docstring).
+
+    Streams in `optional` never decide where to resume. One that went quiet or
+    was switched off for a while would otherwise make every other stream replay
+    from its old position. The cost is that an interruption while an optional
+    stream lags behind the others skips the events in between.
     """
 
-    def __init__(self, db_pool, prefix, streams, **kwargs):
+    def __init__(self, db_pool, prefix, streams, optional=(), **kwargs):
+        self._optional = frozenset(optional)
         self._positions = {
             s: StreamPosition(db_pool, f'{prefix}:{s}', **kwargs)
             for s in streams
@@ -230,7 +236,8 @@ class StreamPositions:
         A stream without a position gets one here (the oldest known, or now
         on a first run). Otherwise an interruption before its first event
         would resume from the other streams' positions and skip its events."""
-        known = [p for p in self._positions.values() if p.last_dt is not None]
+        known = [p for s, p in self._positions.items()
+                 if p.last_dt is not None and s not in self._optional]
         oldest = min(known, key=lambda p: p.last_dt) if known else None
         start = oldest.last_dt if oldest else now or datetime.now(timezone.utc)
         for pos in self._positions.values():

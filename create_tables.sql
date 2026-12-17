@@ -13,7 +13,8 @@ CREATE TABLE flagged_events (
     reverted_at TIMESTAMPTZ,                   -- When a revert/undo of revision_new was observed; NULL = still standing
     corrected_at TIMESTAMPTZ,                  -- When a subsequent non-flagging edit on the same slot fixed the content; NULL = not corrected
     edit_lang VARCHAR(40),                     -- Language of a label/description/alias edit; NULL for statements, sitelinks, other edits
-    editor_type VARCHAR(20)                    -- 'bot', 'ip', 'temp', 'registered' or 'unknown' (utils.editor_type)
+    editor_type VARCHAR(20),                   -- 'bot', 'ip', 'temp', 'registered' or 'unknown' (utils.editor_type)
+    editor_patrolled BOOLEAN                   -- recentchange `patrolled` at the edit (autopatrolled editor); NULL if not given
     -- Optional: Add an index for faster querying on rc_id
     -- CREATE INDEX idx_flagged_events_rc_id ON flagged_events(rc_id);
 );
@@ -64,3 +65,82 @@ ALTER TABLE flagged_events
     ADD COLUMN IF NOT EXISTS editor_type VARCHAR(20);
 COMMENT ON COLUMN flagged_events.edit_lang IS 'Language of a label, description or alias edit (from the edit comment); NULL otherwise';
 COMMENT ON COLUMN flagged_events.editor_type IS 'bot, ip, temp, registered or unknown, at the time of the edit';
+
+-- Editor context and triage (triage.py). editor_patrolled is recentchange's
+-- `patrolled` at the edit. main.py adds it at startup; or run this once.
+ALTER TABLE flagged_events
+    ADD COLUMN IF NOT EXISTS editor_patrolled BOOLEAN;
+COMMENT ON COLUMN flagged_events.editor_patrolled IS 'recentchange patrolled flag at the edit (true = autopatrolled editor); NULL when the event did not say';
+
+-- triage.py counts each editor's earlier flags. Without this it scans the
+-- table. dashboard.py and triage.py create both indexes if missing.
+CREATE INDEX IF NOT EXISTS idx_flagged_events_user
+    ON flagged_events(event_user);
+-- Joins from flags to revert-risk scores, and triage's count of indicators
+-- per revision, include reverted flags, which the partial index above leaves out.
+CREATE INDEX IF NOT EXISTS idx_flagged_events_revision_new
+    ON flagged_events(revision_new);
+
+-- Wikimedia's Wikidata revert-risk score of each item edit, from the public
+-- stream mediawiki.page_revert_risk_wikidata_prediction_change.v1
+-- (revert_risk.py). edit_count, registered_at, user_groups, is_bot and
+-- is_temp describe the editor at the edit. reverted_at is set from the same
+-- mw-reverted tag events as flagged_events.reverted_at. main.py creates the
+-- table on first use.
+CREATE TABLE IF NOT EXISTS revert_risk_scores (
+    rev_id           BIGINT PRIMARY KEY,
+    item_qid         VARCHAR(20),
+    event_timestamp  TIMESTAMPTZ,
+    event_user       VARCHAR(255),
+    probability      REAL NOT NULL,
+    model_version    VARCHAR(40),
+    page_change_kind VARCHAR(20),
+    edit_count       INTEGER,
+    registered_at    TIMESTAMPTZ,
+    user_groups      TEXT[],
+    is_bot           BOOLEAN,
+    is_temp          BOOLEAN,
+    reverted_at      TIMESTAMPTZ,
+    received_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_revert_risk_scores_ts
+    ON revert_risk_scores(event_timestamp);
+
+-- Revisions seen gaining mw-reverted. Scores can arrive days after the edit;
+-- one whose revert came first is stored as reverted from here.
+CREATE TABLE IF NOT EXISTS reverted_revisions (
+    rev_id      BIGINT PRIMARY KEY,
+    reverted_at TIMESTAMPTZ NOT NULL
+);
+
+-- Editor edit count, registration and groups from the Wikidata API, for
+-- flags the revert-risk stream doesn't cover (editor_context.py). Values at
+-- the time of fetching, not at the edit.
+CREATE TABLE IF NOT EXISTS editor_profiles (
+    user_name     VARCHAR(255) PRIMARY KEY,
+    edit_count    INTEGER,
+    registered_at TIMESTAMPTZ,
+    user_groups   TEXT[],
+    missing       BOOLEAN NOT NULL DEFAULT FALSE,
+    fetched_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Edits where the model and wdemon disagree, at fixed thresholds (the report
+-- in revert_risk.py takes others): model_only = score >= 0.8 and no flag;
+-- wdemon_only = flagged and score <= 0.2.
+CREATE OR REPLACE VIEW revert_risk_disagreements AS
+SELECT 'model_only'::text AS kind, s.rev_id, s.item_qid, s.event_user,
+       s.event_timestamp, s.probability, NULL::text[] AS indicators,
+       s.reverted_at, NULL::timestamptz AS corrected_at
+  FROM revert_risk_scores s
+ WHERE s.probability >= 0.8
+   AND NOT EXISTS (SELECT 1 FROM flagged_events f WHERE f.revision_new = s.rev_id)
+UNION ALL
+SELECT 'wdemon_only', s.rev_id, s.item_qid, s.event_user, s.event_timestamp,
+       s.probability,
+       array_agg(DISTINCT f.indicator_name ORDER BY f.indicator_name),
+       COALESCE(s.reverted_at, MIN(f.reverted_at)), MIN(f.corrected_at)
+  FROM revert_risk_scores s
+  JOIN flagged_events f ON f.revision_new = s.rev_id
+ WHERE s.probability <= 0.2
+ GROUP BY s.rev_id;
